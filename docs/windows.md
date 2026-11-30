@@ -1,25 +1,37 @@
-# Windows Beta
+# Windows
 
-The Windows port is a beta with a Rune desktop app (a tray process; see
-[The app](#the-app)), WASAPI capture,
+The Windows build is a Rune desktop app (a tray process; see
+[The app](#the-app)), with WASAPI capture,
 local `transcribe.cpp` transcription, a global shortcut, and generation-safe
 automatic paste. Its daily-use surface includes live microphone, model, and
-shortcut settings, Hold or Toggle shortcut modes, double-tap lock, Paste Last
+shortcut settings, Hold, Tap, and double-tap shortcut modes, Paste Last
 Dictation, recording tones, a click-through HUD, retained History, text
 replacements, a resident system tray, and per-user Launch at login. Global and
 contextual Modes can rewrite completed dictation through the same
 deadline-bounded OpenCode processing policy as macOS, then run ordered built-in
 or user-defined TypeScript transformations.
 
-The default shortcut is `Ctrl+Space`. In **Hold** mode, hold both keys while
-speaking and release Space to transcribe and paste. In **Toggle** mode, press
-`Ctrl+Space` to start and again to finish. Only Escape cancels; holding a
-modifier on its own does nothing. Hex consumes the chord while it matches, so
-applications and input methods no longer see `Ctrl+Space`; rebind it in Settings
-if you rely on that chord elsewhere. To let another app use the same key, such as
-a Discord push-to-talk key, turn on **Share dictation shortcut with other apps**
-under Advanced: Hex still reacts to it but passes its key-down and key-up on,
-which can also trigger that binding in other apps. In Hold mode, tap the shortcut twice within
+The default shortcut is the left **Alt** key alone, the key under your thumb
+where Option sits on a Mac ([#2278](https://github.com/anomalyco/hex/issues/2278)).
+In **Hold** mode, hold Alt while speaking and release it to transcribe and
+paste. In **Toggle** mode, press Alt to start and again to finish, or press
+the **Cancel** shortcut (Escape by default) to throw the recording away; Hex
+takes that key only while a recording runs. Hold mode has no cancel shortcut
+(releasing the hold transcribes and pastes). Alt is the shortcut only while it is held
+alone: another key, or a modifier the shortcut doesn't include, joining it
+makes an ordinary chord for the app in front (Alt-tab, Alt+F4, Alt+Shift for
+the input language, or Ctrl on the way to Ctrl+Alt+V), which cancels the
+press before anything is transcribed, and AltGr keeps typing on the layouts
+that use it. With Labs › Hold through other keys, a hold that is already a
+second old keeps recording through those keys instead. Windows opens its
+menus on an Alt tap, so Hex swallows Alt's release when nothing joined it,
+the way macOS keeps Option from opening its menus. A hold another key or
+modifier joined leaves the release to the app, unless Hex swallowed a key of
+that chord too (Paste Last's V, say), which brings the mask back. Rebind it in
+Settings if you rely on a bare Alt elsewhere. To let another app use the same
+key, such as a Discord push-to-talk key, turn on **Share dictation shortcut
+with other apps** under Advanced: Hex still reacts to it but passes its
+key-down and key-up on, which can also trigger that binding in other apps. In Hold mode, tap the shortcut twice within
 300 ms to lock recording, then press it again to finish. Paste Last defaults to
 `Ctrl+Alt+V`. Settings changes apply live or through an automatic listener
 restart.
@@ -29,27 +41,34 @@ app and **Disabled** when it does nothing.
 
 ## Install
 
+x86_64 PCs need a 2013 or newer processor with AVX2 (Intel Haswell / AMD Excavator or later); on an older processor Hex shows a message and quits instead of starting.
+
 Download and run the installer for your PC:
 
-- x64: [`HEX-Setup-2.3.1-x64.exe`](https://anoma.ly/hex/files/releases/HEX-Setup-2.3.1-x64.exe)
-- ARM64: [`HEX-Setup-2.3.1-arm64.exe`](https://anoma.ly/hex/files/releases/HEX-Setup-2.3.1-arm64.exe)
+- x64: [`HexSetup.exe`](https://anoma.ly/hex/download/windows-x64-setup)
+- ARM64: [`HexSetup.exe`](https://anoma.ly/hex/download/windows-arm64-setup)
+
+Until Hex's first stable release these are the newest dev build, which keeps
+updating itself from the Dev channel; afterwards, the stable release.
 
 [anoma.ly/hex](https://anoma.ly/hex/) picks the right one. The
 installer needs no administrator rights: it installs for the current user,
-adds Hex to the Start menu and to **Settings › Apps** for uninstalling, and
-opens Hex, whose first run downloads a speech model. Releases built once
+adds Hex to the Start menu, to **Settings › Apps** for uninstalling, and
+`hex` to PATH for terminals, and opens Hex, whose first run downloads a speech
+model. Releases built once
 Anomaly's Azure Artifact Signing is configured are Authenticode-signed
 ([windows-signing.md](windows-signing.md)). Until then, and while a new
 publisher builds SmartScreen reputation, SmartScreen may say it protected your
 PC; choose **More info**, then **Run anyway**.
 
-**x64** decodes on the GPU through Vulkan and needs a current NVIDIA, AMD, or
-Intel graphics driver (it supplies `vulkan-1.dll`); the installer stops with an
-explanation when it is missing. **ARM64** decodes on the CPU. Both are
+**x64** decodes on the GPU through Vulkan 1.2, which a current NVIDIA, AMD, or
+Intel graphics driver supplies (`vulkan-1.dll`). With a missing or older
+driver Hex still starts and decodes on the CPU, and Settings › Speech engine
+says so. **ARM64** decodes on the CPU. Both are
 self-contained: no Visual C++ Redistributable is required. Hex then keeps
 itself current through the signed update feed. Uninstalling removes every
-installed version, the shortcut, and Launch at login, and keeps settings, logs,
-history, and models in `%APPDATA%\hex`.
+installed version, the shortcut, and Launch at login, and keeps settings and
+history in `%APPDATA%\hex` and logs and models in `%LOCALAPPDATA%\hex`.
 
 The installer and the script below create the same managed layout, so either
 can replace the other. For a scripted install:
@@ -59,6 +78,30 @@ powershell -ExecutionPolicy Bypass -Command "iwr https://anoma.ly/hex/files/inst
 ```
 
 Uninstall a script install with `install-windows.ps1 -Uninstall`.
+
+The managed layout is `%APPDATA%\hex\versions\<version>\` holding `hex.exe`,
+the app, a GUI program so launching Hex opens no console window, and
+`hex.com`, its console entry point, which runs `hex.exe` with the same
+arguments, waits for it, and returns its exit code (`hex` and `hex app` only
+start the app and return). Shortcuts, Launch at login,
+and the Start menu open `hex.exe`. `%APPDATA%\hex\bin\hex.com`, a copy that
+runs the version `current-version` names, is on the user's PATH, and a
+terminal resolves `hex` to it before any `hex.exe` because PATHEXT lists
+`.COM` first. Terminals opened before the install need reopening to see PATH.
+
+## Known Issues
+
+**Discord shows "Playing HEX: Shards of Fate"**
+([#445](https://github.com/anomalyco/hex/issues/445)). With game activity
+detection on, Discord Desktop matches the running `hex.exe` to the verified game
+*HEX: Shards of Fate*. It then shows that game on your profile for as long as
+Hex runs. The reporter's local test suggests Discord matches on the executable
+name. Hex keeps the name `hex.exe` because the installer, updater, Start Menu
+shortcut, and Launch at login all use the managed
+`%APPDATA%\hex\versions\<version>\hex.exe` path. The problem has been reported
+to Discord. Until Discord fixes its game list, open Discord's
+**Settings › Registered Games** (or **Activity Privacy**) and hide the detected
+entry, or turn off activity sharing there. Hex works the same either way.
 
 ## Streaming Dictation
 
@@ -87,6 +130,21 @@ whole clip. CPU devices (including ARM64) always use the whole-clip path. Set
 also set `TRANSCRIBE_CMAKE_ARGS=-DGGML_NATIVE=OFF`; without it ggml tunes its
 CPU kernels to the build machine and the binary can crash on older CPUs.
 
+An x64 PC below the release floor (for example Ivy Bridge: AVX and F16C, but no
+AVX2) can still build from source. In PowerShell:
+
+```powershell
+$env:TRANSCRIBE_CMAKE_ARGS = "-DGGML_NATIVE=OFF -DGGML_SSE42=ON -DGGML_AVX=ON -DGGML_F16C=ON -DGGML_AVX2=OFF -DGGML_BMI2=OFF -DGGML_FMA=OFF"
+$env:HEX_X86_BASELINE = "ivybridge"
+cargo build --release
+```
+
+A missing flag fails the build with the full value. After switching between this
+build and a normal one, run `cargo clean -p transcribe-cpp-sys` first, so ggml
+is configured from scratch. Such a build is not an official release, is slower
+on newer CPUs, and never self-updates: every official artifact targets
+x86-64-v3 and would not start on that PC.
+
 Run the checked-in setup script from the repository root. It keeps an existing
 compatible Visual Studio installation and installs only missing prerequisites.
 
@@ -106,7 +164,8 @@ cargo run -- devices
 cargo run -- model devices
 ```
 
-Install the default English model, load it, and transcribe a WAV file:
+Install the selected model (with Hex stopped, `model install` downloads and
+selects it in this process), load it, and transcribe a WAV file:
 
 ```powershell
 cargo run -- model install
@@ -114,12 +173,12 @@ cargo run -- model check
 cargo run -- model transcribe .\sample.wav
 ```
 
-For Polish, select the multilingual Parakeet model explicitly:
+For Polish, name the multilingual Parakeet model:
 
 ```powershell
-cargo run -- model install --model parakeet_v3 --language pl
-cargo run -- model check --model parakeet_v3 --language pl
-cargo run -- capture --model parakeet_v3 --language pl --copy
+cargo run -- model install parakeet_v3 --language pl
+cargo run -- model check parakeet_v3 --language pl
+cargo run -- record --model parakeet_v3 --language pl --copy
 ```
 
 Open the desktop application after the model is installed:
@@ -145,18 +204,40 @@ by the app:
 cargo run -- listen --model parakeet_v3 --language pl
 ```
 
-`capture` prewarms the selected model and opens the microphone before prompting.
+`record` prewarms the selected model and opens the microphone before prompting.
 Press Enter once to start, then again to stop. Captures shorter than 300 ms are
 discarded. `--device` accepts a case-insensitive fragment from `devices`.
 
-Runtime data is stored under `%APPDATA%\hex`. Observations are in
+Runtime data is stored under `%APPDATA%\hex`, except logs and speech models,
+which belong to this computer and live in `%LOCALAPPDATA%\hex`: on managed
+networks Windows copies the Roaming folder to a server at every sign-in, which
+hundreds of megabytes of models would slow down. An older Hex's `logs` and
+`models` move there once (`app_paths::machine_local`); while a running Hex
+holds them, the Roaming copy stays in use. Observations are in
 `logs\live.ndjson`, and native/runtime diagnostics are in `logs\process.log`,
 including every panic with its thread and backtrace. A worker that stops
-unexpectedly leaves its cause there. The app detaches from its console at
-launch, so it has no stdout or stderr.
+unexpectedly leaves its cause there. `hex.exe` is a GUI program, so a launch
+from Explorer, the Start menu, or login opens no console window. Run from a
+terminal, it prints startup errors there, then the app leaves the terminal and
+has no stdout or stderr.
 Successful pasted dictations are retained, subject to the selected retention
 window and hard size limits, in `history.json`. Captured audio is never retained
 by default.
+
+## Control commands
+
+The `hex` control commands ([docs/cli.md](cli.md)) drive the running tray app
+as they do on macOS: `status`, `start`, `quit`, `restart`, `dictation
+start|stop|cancel|toggle` (with `stop --print`), `paste-last`, `settings`,
+`model`, `window`, `vocabulary`, `history clear`, `check-for-updates`,
+`launch-at-login` (the Run key), `onboarding reset`, `logs`, and `commands
+init|check`, `annotate`, `meetings record|stop|copy-last`, `history`, and
+`mcp`. They reach it through its local API (`local-api.json` in
+`%APPDATA%\hex` and the bearer-authenticated `POST /control`). Dictation commands go
+to the listener's own loop as a shortcut press would, and `annotate`
+start, stop, cancel, and status wait for its capture host. `history`,
+`meetings`, and `mcp` work as on macOS. `hex restart`
+quits, waits for the drain, and starts `hex app --hidden` again.
 
 ## Custom Transformations
 
@@ -171,8 +252,7 @@ global or contextual mode and applies to the next output job. Each
 transformation call is limited to one second and the engine to 64 MiB; a
 failed step preserves the previous pipeline output. Saving the config reloads
 it; a config that fails to load keeps the previous one and shows its error in
-the card. Literal voice commands in the same config remain unavailable on
-Windows until a real streaming command recognizer lands.
+the card.
 
 ## The App
 
@@ -182,7 +262,8 @@ fixtures without starting anything: `hex app -- --snap out.png --scene modes`.
 ```ts
 hex app
 ├── named event already held -> signal it (the running app shows its window) -> exit
-└── becomes the app                                   // windows_rune::open
+└── becomes the app                                   // windows::rune::open
+    ├── the local API's POST /control -> control::host::answer
     ├── runtime thread: WindowsDesktopHost (listener, model preparation, OpenCode, transformations, updater), publishes every 250 ms
     ├── main thread: rune::App's winit loop and the window; rune::Tray runs on its own thread
     ├── --hidden -> windowless start; close -> hide (keep_running)
@@ -192,19 +273,19 @@ hex app
 
 - Quit Hex in the window or the tray stops the listener and ends the app;
   closing the window only hides it.
-- The window uses the shared Rune panes (General, Modes, Voice Action,
+- The window uses the shared Rune panes (General, Modes,
   History, the transcription picker, first-run setup) with Windows rows:
   Launch at login (the current-user Run key), no terminal-paste row. The
   sidebar footer holds Check for updates, and Download update for unmanaged
   installs. Shortcuts are recorded by
   polling the keyboard with the listener's hook suspended, because modifier-only chords never reach the window as key events.
-- Models are prepared in-process through `transcription_preparation`; the
+- Models are prepared in-process through `transcription/preparation`; the
   runtime saves the selection when it is ready and restarts the listener.
-- Enable on launch waits until first-run setup has recorded completion.
+- Enable on launch waits until first-run setup is ready (so the tour's
+  practice can dictate), or the tour finished without a model.
 - The dictation HUD is a Rune overlay (`rune_hud.rs`, shared with Linux): a
-  HUD thread steps the shared indicator model (and Dot scope with its
-  experiment on) and the overlay's compositor draws each frame on the GPU with
-  `rune_hud.wgsl`, the WGSL port of the macOS shaders; Rune shows it in a topmost tool window
+  HUD thread steps the shared indicator model and Dot scope, and the
+  overlay's compositor draws each frame on the GPU with `rune_hud.wgsl`; Rune shows it in a topmost tool window
   with `WS_EX_NOACTIVATE|WS_EX_TRANSPARENT|WS_EX_LAYERED`, shown with
   `SW_SHOWNOACTIVATE`, 12 pt from the top or 24 pt above the taskbar. The
   same model, shaders, and overlay run on Linux; on Windows it is only
@@ -213,10 +294,16 @@ hex app
   (its HWND through `WindowHandle::with_raw_handle`) for the taskbar,
   Alt-Tab, and the caption. The native title bar keeps its icon and title,
   blended into the window: DWM paints the caption the theme's `bg_deep`
-  (`DWMWA_CAPTION_COLOR`, Windows 11; Windows 10 keeps its own caption
-  color). The view repaints it when the system theme switches.
+  (`DWMWA_CAPTION_COLOR`; Windows 10 has no caption colour and keeps DWM's
+  own dark or light caption from `DWMWA_USE_IMMERSIVE_DARK_MODE`, and builds
+  before 19041 keep the OS caption) and draws its text and buttons in the
+  window's light or dark mode. The view re-applies both when the window's
+  theme changes, and a window subclass re-applies that caption after a
+  `WM_SETTINGCHANGE` while Appearance forces a theme different from the OS:
+  winit repaints the frame from the OS theme on each one, and only reports
+  `ThemeChanged` when the OS theme actually changed. The subclass removes
+  itself when the window is destroyed.
 - Without a tray (creation failed) closing the window quits Hex.
-  See the [single-process plan](plans/single-process.md#windows-under-rune).
 
 **This app has never run on Windows.** Earlier releases shipped a GPUI app
 that a person did run; that app is gone, and the Rune app replaces it in the
@@ -263,7 +350,7 @@ current-user startup registry, UI Automation, and Windows capture APIs.
 
 | Area | Windows status |
 | --- | --- |
-| Local hold-to-dictate, Toggle mode, timestamped boundaries, Escape, paste | Implemented |
+| Local hold-to-dictate, Toggle mode, timestamped boundaries, paste | Implemented |
 | Live model, shortcut, and microphone selection | Implemented |
 | Double-tap lock and Paste Last Dictation | Implemented |
 | Clipboard preservation and generation-safe restoration | Implemented |
@@ -271,20 +358,19 @@ current-user startup registry, UI Automation, and Windows capture APIs.
 | History retention, list, detail, search, copy, delete, and clear | Implemented |
 | Text replacements | Implemented in the Windows Modes pane using the shared phrase-boundary replacement engine |
 | Application picker in Modes | Implemented; lists Start menu shortcuts, App Paths, and apps with an open window, with each executable's icon; "Choose a file…" opens the native dialog through `rune::FileDialogs` |
-| Interface language | Implemented on every OS; English, Polish, Chinese, Japanese, German, Spanish, and Ukrainian |
-| Resident tray and Launch at login | Implemented |
+| Interface language | Implemented on every OS; English, Polish, Simplified and Traditional Chinese, Japanese, German, Spanish, Ukrainian, Portuguese (Brazil), French, Russian, Hungarian, and Turkish |
+| Resident tray and Launch at login | Implemented; the tray menu (shared with Linux) has Paste last dictation, the speech-model picker, and the recording state |
 | Application modes with per-mode corrections, OpenCode rewriting, and transformations | Implemented on the shared ordered processing policy; global and contextual profiles persist their own corrections, model, reasoning variant, deadline, and ordered built-in/TypeScript transformations, while modes match by application name — physical end-to-end paste/UI validation remains |
-| Voice Action with selected-text capture and in-app OpenCode model selection | Implemented; selection is read through a clipboard round trip rather than UI Automation |
-| Recognition hints for Whisper-family models | Implemented |
+| Vocabulary as Whisper and Qwen3-ASR's context prompt | Implemented |
 | Release microphone while idle | Implemented; mutually exclusive with audio pre-roll, as documented in Settings |
 | While-dictating audio control (mute other apps or pause media) | Implemented via WASAPI session volumes and GSMTC |
 | Signed automatic self-update for managed installs | Implemented for x64 and ARM64; the same ed25519 key and `https://anoma.ly/hex/files` origin as Linux, one feed per architecture, activating into a user-local versions directory. Checks 10 s after launch and every 6 h (or Check for updates); a staged update shows Restart to update in the tray menu and the window's sidebar footer, and the tray tooltip says an update is available. Source builds keep the GitHub release link (Download update); CI test builds never check |
-| Web-domain mode rules and browser context via UI Automation | Implemented; the page URL comes from the browser's UIA document element, bounded so a hung provider degrades to application-only context |
-| Opt-in voice Commands | Missing; blocked on a Windows streaming command model |
-| Managed installer with Start Menu integration and clean uninstall | Implemented as `scripts/install-windows.ps1`; it creates the self-updating versions layout, and updates retarget the managed shortcut and Launch-at-login entry |
-| First-run onboarding | Implemented; a fresh install picks a dictation language, downloads its recommended model with live progress, and starts listening only once setup is recorded — the shared Rune tour |
-| Activity pane with the live session and recent transcripts | Implemented in developer builds; the shared read-only pane |
-| Developer Meetings, live drafts, and meeting paste | Missing |
+| Web-domain mode rules and browser context via UI Automation | Implemented; the page URL comes from the browser's UIA document element, bounded so a hung provider degrades to application-only context. Meeting detection reads the microphone-holding browser's own windows the same way (titles first, then document addresses, one read in flight within a 2 s deadline, never searching a page's content), so a Meet or Teams page is named by its site |
+| Meeting call detection and call site names | Implemented on the shared detector: Windows audio sessions and executables map to the macOS keys, and a browser's call page is read from its windows through UI Automation, with whole-window titles reduced to the page's (Edge's profile and other-tab count removed); not observed on a real Windows call |
+| Managed installer with Start Menu integration and clean uninstall | Implemented as `.github/release/install-windows.ps1`; it creates the self-updating versions layout, and updates retarget the managed shortcut, Desktop shortcuts and taskbar pins pointed at an old `versions\<version>\hex.exe` (and an icon from that version), and the Launch-at-login entry |
+| First-run onboarding | Implemented; a fresh install picks a dictation language, downloads its recommended model with live progress, and starts listening only once setup is recorded — the shared first-run story, with a Microphone page only while the privacy switch is off and the practice game on the real shortcut |
+| Activity pane with the live session and recent dictations | Implemented in developer builds; the shared read-only pane (phases and timing; the event log keeps no dictated text) |
+| Developer Meetings and live drafts | Missing |
 | Local transcription API and public TypeScript SDK host lifecycle on Windows | Missing; see Local Transcription Service |
 | Streaming finish with whole-clip fallback | Implemented on GPU devices with Parakeet Unified English |
 
@@ -293,11 +379,22 @@ Linux use.
 
 The Windows window uses the shared design system
 ([design-system.md](design-system.md)): the same Rune panes as macOS and
-Linux under the native title bar. Mode processing, OpenCode rewriting, Voice Action, and transformations run
-through the same `dictation_processor` and `personal_commands` modules as
-macOS; Windows reaches OpenCode through the `opencode2 api` CLI. Like macOS,
-an unset OpenCode model tries the ranked recommended models before the
-OpenCode default.
+Linux under the native title bar. Mode processing, OpenCode rewriting, and transformations run
+through the same `dictation/processor` and `personal_commands` modules as
+macOS, and Windows reaches the running OpenCode service the same way: its
+registration file and loopback HTTP, never a CLI. Like macOS,
+an unset OpenCode model in a mode tries the ranked recommended models before
+the OpenCode default, while meeting notes with no chosen model ask only
+OpenCode's own default model. An OpenCode service running inside WSL2 is
+found only with Labs › OpenCode in WSL on: WSL2 forwards its loopback URL, and
+the lab adds
+the default distribution's registration and a Linux workspace path for
+`x-opencode-directory`. With the lab on, a WSL service that answers is used
+ahead of a Windows one; the Windows service is used when WSL answers nothing.
+Annotate's capture sends use the same service: the prompt's "Recorded at"
+line names the capture folder as a Linux `/mnt/…` path while the summary
+header keeps the Windows path. Off, Hex reads only the
+Windows registration and an OpenCode in WSL isn't found.
 Remaining panes should be added only with their complete Windows behavior;
 empty look-alike screens do not count as parity.
 
@@ -307,15 +404,15 @@ The Windows listener preserves physical press/release timestamps, keeps audio
 capture off the transcription and paste worker, and restores the previous
 clipboard only when no newer clipboard change supersedes it.
 `check-windows` builds and tests the optimized MSVC release for x64 and ARM64
-on every pull request. The remaining code
+in Release's check and stable channels; pull requests only compile x64. The remaining code
 parity slice is the developer-only Meetings surface after the physical matrix
-is green; opt-in Commands wait on a Windows streaming command model. Shared
+is green. Shared
 first-run onboarding, complete OpenCode mode rewriting controls, and the bounded
 TypeScript transformation host already ship. Windows releases are built for
 x64 and ARM64 by
 [`release.yml`](../.github/workflows/release.yml) with
 [`scripts/build-windows.sh`](../scripts/build-windows.sh), Authenticode-signed,
 and published to the Anomaly release service with the other platforms
-(`docs/releasing.md`); [`scripts/install-windows.ps1`](../scripts/install-windows.ps1)
+(`docs/releasing.md`); [`.github/release/install-windows.ps1`](../.github/release/install-windows.ps1)
 installs from its stable manifest. Users install
 with the command under [Install](#install).

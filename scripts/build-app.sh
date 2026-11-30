@@ -41,7 +41,6 @@ executable_name=hex
 
 bundle="$root/target/app/$bundle_name"
 executable="$bundle/Contents/MacOS/$executable_name"
-frameworks="$bundle/Contents/Frameworks"
 
 sign() {
   if [ "$identity" = - ]; then
@@ -55,7 +54,9 @@ export MACOSX_DEPLOYMENT_TARGET=15.0
 # Cargo may run through a wrapper that does not forward the environment (Kit's
 # HiveMind-backed cargo), so build-time variables also travel as --config.
 env_args=()
-if [ -z "${HEX_COMMIT:-}" ] && { [ "${HEX_LOCAL_BUILD:-}" = 1 ] || [ "${HEX_TEST_BUILD:-}" = 1 ]; }; then
+if [ "${HEX_LOCAL_BUILD:-}" = 1 ]; then
+  HEX_COMMIT=$(git -C "$root" rev-parse HEAD 2>/dev/null || printf '%s' "${HEX_COMMIT:-}")
+elif [ -z "${HEX_COMMIT:-}" ] && [ "${HEX_TEST_BUILD:-}" = 1 ]; then
   HEX_COMMIT=$(git -C "$root" rev-parse --short=7 HEAD 2>/dev/null || true)
 fi
 for name in HEX_LOCAL_BUILD HEX_TEST_BUILD HEX_COMMIT HEX_BUILD_CHANNEL; do
@@ -69,9 +70,9 @@ for name in HEX_LOCAL_BUILD HEX_TEST_BUILD HEX_COMMIT HEX_BUILD_CHANNEL; do
 done
 # The helper's embedded Info.plist names Hex, not Scrawl.
 SCRAWL_HELPER_PLIST="$root/packaging/macos/scrawl-helper-Info.plist" \
-  cargo build --locked --release ${env_args[@]+"${env_args[@]}"} --manifest-path "$root/Cargo.toml"
+  cargo build --locked --release ${env_args[@]+"${env_args[@]}"} --manifest-path "$root/Cargo.toml" >&2
 rm -rf "$bundle"
-mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" "$bundle/Contents/Library" "$frameworks"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" "$bundle/Contents/Library"
 cp "$root/target/release/hex" "$executable"
 cp "$root/target/release/scrawl-helper" "$bundle/Contents/MacOS/scrawl-helper"
 cp "$root/app/Info.plist" "$bundle/Contents/Info.plist"
@@ -106,16 +107,6 @@ xcrun actool "$root/app/AppIcon.icon" \
   --notices >&2
 cp "$icon_output/AppIcon.icns" "$icon_output/Assets.car" "$bundle/Contents/Resources/"
 
-set -- "$root"/.venv/lib/python*/site-packages/moonshine_voice
-moonshine_dir=$1
-if [ ! -d "$moonshine_dir" ]; then
-  echo "Moonshine is not installed. Run ./scripts/setup.sh." >&2
-  exit 1
-fi
-cp "$moonshine_dir/libmoonshine.dylib" "$frameworks/"
-cp "$moonshine_dir/libonnxruntime.1.23.2.dylib" "$frameworks/"
-sign "$frameworks/libonnxruntime.1.23.2.dylib"
-sign "$frameworks/libmoonshine.dylib"
 sign "$bundle/Contents/Library/HexMicrophone.driver"
 # Hex runs it only to decode the capture's movie, which needs no
 # entitlement; anything it touches is attributed to Hex, its responsible

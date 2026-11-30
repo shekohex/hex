@@ -12,9 +12,9 @@ use super::lists::{
     detail_header, detail_title, fact, message, placeholder, section_label, source_item,
     source_list, split,
 };
-use crate::desktop_activity::DesktopActivity;
-use crate::desktop_i18n::{event_age, tr};
-use crate::events::{EventReader, VoiceEvent, VoiceState};
+use crate::desktop::activity::DesktopActivity;
+use crate::desktop::events::{EventReader, VoiceEvent, VoiceState};
+use crate::desktop::i18n::{event_age, tr};
 
 const LIMIT: usize = 100;
 
@@ -69,8 +69,8 @@ impl ActivityPane {
     }
 
     pub(super) fn fixture() -> Self {
-        use crate::events::{DictationPhase, DictationProcessing, TranscriptPhase};
-        let now = crate::events::now_ms();
+        use crate::desktop::events::{DictationPhase, DictationProcessing, TranscriptPhase};
+        let now = crate::desktop::events::now_ms();
         let at = |seconds: u64| now - seconds * 1_000;
         let events = vec![
             VoiceEvent::Dictation {
@@ -80,6 +80,7 @@ impl ActivityPane {
                 processing: Some(DictationProcessing {
                     profile: "Chat".into(),
                     latency_ms: 910,
+                    model: Some("anthropic/claude-haiku-4-5".into()),
                     fallback: None,
                 }),
                 reason: None,
@@ -110,7 +111,6 @@ impl ActivityPane {
             VoiceEvent::Context {
                 timestamp_ms: at(12),
                 application: Some("Slack".into()),
-                browser_url: None,
             },
             VoiceEvent::State {
                 timestamp_ms: at(60),
@@ -148,7 +148,7 @@ pub(super) fn pane(ui: &Ui, p: Paint) -> (Vec<El>, El) {
                 .center_y()
                 .child(status_dot(if active { p.success() } else { p.muted() }))
                 .child(
-                    text(tr(state))
+                    text(tr(state.name()))
                         .key("state")
                         .font(DESCRIPTION)
                         .color(p.text()),
@@ -185,7 +185,7 @@ pub(super) fn pane(ui: &Ui, p: Paint) -> (Vec<El>, El) {
     for (index, event) in pane.events.iter().enumerate() {
         let selected = pane.selected == Some(index);
         let boundary = matches!(event, VoiceEvent::SessionStarted { .. });
-        let summary = crate::desktop_activity::event_summary(event);
+        let summary = crate::desktop::activity::event_summary(event);
         let mut item = row()
             .key(format!("activity-event{index}"))
             .role("button")
@@ -221,7 +221,7 @@ pub(super) fn pane(ui: &Ui, p: Paint) -> (Vec<El>, El) {
         }
         list = list.child(source_item(item, selected));
     }
-    let list = super::scroll_body("activity-scroll", source_list(list));
+    let list = super::scroll_body(p.k, "activity-scroll", source_list(list));
     let detail = match pane.selected.and_then(|index| pane.events.get(index)) {
         None => placeholder(p, "activity-detail", "Select an activity row."),
         Some(event) => {
@@ -232,11 +232,12 @@ pub(super) fn pane(ui: &Ui, p: Paint) -> (Vec<El>, El) {
                 .shrink()
                 .px(METRICS.gutter)
                 .child(detail_header(
-                    detail_title(p, &crate::desktop_activity::event_summary(event)),
+                    detail_title(p, &crate::desktop::activity::event_summary(event)),
                     Vec::new(),
                     Vec::new(),
                 ))
                 .child(super::scroll_body(
+                    p.k,
                     "activity-detail-scroll",
                     col()
                         .key("body")

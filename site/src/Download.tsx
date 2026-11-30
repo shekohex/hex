@@ -1,5 +1,5 @@
-import * as m from "motion/react-m"
-import { useEffect, useState, type ReactNode } from "react"
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react"
+import { ANDROID_PATH, IOS_PATH } from "./base"
 import type { Platform } from "./platform"
 import { RELEASE } from "./release"
 
@@ -27,32 +27,38 @@ export function LinuxMark() {
   )
 }
 
-function ShareMark() {
+export function MobileMark() {
   return (
     <svg aria-hidden="true" viewBox="0 0 24 24" className="mark mark--stroke">
-      <path d="M12 15V4M8 8l4-4 4 4M6 12v7h12v-7" />
+      <rect x="7" y="3.5" width="10" height="17" rx="2.2" />
+      <path d="M10.5 17.25h3" />
     </svg>
   )
 }
 
-const SEP = "\u2002\u00b7\u2002"
+export type Os = "mac" | "windows" | "linux" | "mobile"
+export type DesktopOs = Exclude<Os, "mobile">
 
-export const PLATFORM_NAMES: Record<Platform, string> = {
-  mac: "Mac",
-  "mac-intel": "Mac",
-  "windows-x64": "Windows",
-  "windows-arm64": "Windows",
-  linux: "Linux",
-  mobile: "Mac, Windows, and Linux",
+// The key and name each desktop tab shows, so the hero follows the tab the
+// visitor picks instead of staying on their own OS.
+export const OS_SHORTCUTS: Record<DesktopOs, string> = {
+  mac: "Option",
+  windows: "Alt",
+  linux: "Alt+Space",
 }
 
-export const SHORTCUTS: Record<Platform, string> = {
-  mac: "Option",
-  "mac-intel": "Option",
-  "windows-x64": "Ctrl+Space",
-  "windows-arm64": "Ctrl+Space",
-  linux: "Alt+Space",
-  mobile: "a shortcut",
+export const OS_NAMES: Record<DesktopOs, string> = {
+  mac: "Mac",
+  windows: "Windows",
+  linux: "Linux",
+}
+
+// The hero keycap's legend, in the site's lowercase keycap voice.
+export const OS_KEY_LEGENDS: Record<Os, string> = {
+  mac: "option",
+  windows: "alt",
+  linux: "alt + space",
+  mobile: "option",
 }
 
 function useCopy(): [boolean, (text: string) => void] {
@@ -70,200 +76,402 @@ function useCopy(): [boolean, (text: string) => void] {
   ]
 }
 
-function Command({ text, label }: { text: string; label: string }) {
+type Arch = "x64" | "arm64"
+
+interface Choice {
+  id: string
+  label: string
+}
+
+interface Row {
+  label: string
+  note?: string
+  file?: string
+  href?: string
+  external?: boolean
+  actionLabel?: string
+  command?: string
+  // A small switch inside the row, e.g. x64/ARM64 or the Linux package format.
+  choices?: Choice[]
+  chosen?: string
+  choose?: (id: string) => void
+}
+
+type Package = "deb" | "rpm" | "nix" | "aur"
+
+interface Choices {
+  arch: Arch
+  setArch: (arch: Arch) => void
+  pkg: Package
+  setPkg: (pkg: Package) => void
+}
+
+const ARCHES: Choice[] = [
+  { id: "x64", label: "x64" },
+  { id: "arm64", label: "ARM64" },
+]
+
+const OSES: { id: Os; label: string; mark: ReactNode }[] = [
+  { id: "mac", label: "macOS", mark: <AppleMark /> },
+  { id: "windows", label: "Windows", mark: <WindowsMark /> },
+  { id: "linux", label: "Linux", mark: <LinuxMark /> },
+  { id: "mobile", label: "Mobile", mark: <MobileMark /> },
+]
+
+function rows(os: Os, intelMac: boolean, { arch, setArch, pkg, setPkg }: Choices): Row[] {
+  const linux = RELEASE.linux
+  const archSwitch = { choices: ARCHES, chosen: arch, choose: (id: string) => setArch(id as Arch) }
+  // Hex runs only on Apple silicon, so an Intel Mac gets the reason, not a download.
+  if (os === "mac" && intelMac) return [{ label: "Download", note: "Requires an Apple silicon Mac" }]
+  if (os === "mac")
+    return [
+      { label: "Download", note: "Apple silicon, macOS 15 or later", file: RELEASE.mac.url },
+      { label: "Homebrew", command: RELEASE.homebrew },
+    ]
+  if (os === "windows")
+    return [
+      { label: "Installer", file: arch === "arm64" ? RELEASE.windowsArm64.url : RELEASE.windowsX64.url, ...archSwitch },
+      { label: "PowerShell", command: RELEASE.windows.command },
+    ]
+  if (os === "mobile")
+    return [
+      {
+        label: "iOS",
+        note: "App Store, iOS 18 or later",
+        href: IOS_PATH,
+        external: true,
+        actionLabel: "Get Hex for iOS on the App Store",
+      },
+      {
+        label: "Android",
+        note: "Hex Preview APK, Android 12 or later",
+        href: ANDROID_PATH,
+        actionLabel: "Get Hex Preview for Android",
+      },
+    ]
+  const packages: (Choice & { command: string })[] = [
+    { id: "deb", label: "Debian", command: linux.deb[arch] },
+    { id: "rpm", label: "Fedora", command: linux.rpm[arch] },
+    { id: "nix", label: "Nix", command: RELEASE.nix },
+    ...(linux.aur !== undefined ? [{ id: "aur", label: "AUR", command: linux.aur }] : []),
+  ]
+  const chosenPackage = packages.find((entry) => entry.id === pkg) ?? packages[0]
+  return [
+    { label: "Script", command: linux.command },
+    {
+      label: "Package",
+      command: chosenPackage.command,
+      choices: packages,
+      chosen: chosenPackage.id,
+      choose: (id) => setPkg(id as Package),
+    },
+    { label: "Binary", file: linux.binary[arch], ...archSwitch },
+  ]
+}
+
+export function osOf(platform: Platform): Os {
+  if (platform.startsWith("windows")) return "windows"
+  if (platform.startsWith("linux")) return "linux"
+  if (platform === "mobile") return "mobile"
+  return "mac"
+}
+
+const archOf = (platform: Platform): Arch => (platform.endsWith("arm64") ? "arm64" : "x64")
+
+const ICON = { viewBox: "0 0 24 24", fill: "none", stroke: "currentColor", strokeWidth: 1.8, strokeLinecap: "round", strokeLinejoin: "round" } as const
+
+function CopyIcon() {
+  return (
+    <svg aria-hidden="true" className="stack__icon" {...ICON}>
+      <rect x="8.5" y="8.5" width="11" height="11" rx="2" />
+      <path d="M15.5 8.5V6.5a2 2 0 0 0-2-2h-7a2 2 0 0 0-2 2v7a2 2 0 0 0 2 2h2" />
+    </svg>
+  )
+}
+
+function CheckIcon() {
+  return (
+    <svg aria-hidden="true" className="stack__icon" {...ICON}>
+      <path d="m5 12.5 4.5 4.5L19 7.5" />
+    </svg>
+  )
+}
+
+function DownloadIcon() {
+  return (
+    <svg aria-hidden="true" className="stack__icon" {...ICON}>
+      <path d="M12 4.5v11M7 11l5 5 5-5M5 19.5h14" />
+    </svg>
+  )
+}
+
+function ExternalIcon() {
+  return (
+    <svg aria-hidden="true" className="stack__icon" {...ICON}>
+      <path d="M7 17 17 7M9 7h8v8" />
+    </svg>
+  )
+}
+
+function ArrowRightIcon() {
+  return (
+    <svg aria-hidden="true" className="stack__icon" {...ICON}>
+      <path d="M5 12h14M13 6l6 6-6 6" />
+    </svg>
+  )
+}
+
+function StackRow({ row }: { row: Row }) {
   const [copied, copy] = useCopy()
   return (
-    <div className="command">
-      <code aria-label={label}>{text}</code>
-      <button type="button" className="command__copy" onClick={() => copy(text)}>
-        {copied ? "Copied" : "Copy"}
-      </button>
+    <div className="stack__row">
+      <span className="stack__label">{row.label}</span>
+      <span className="stack__value">
+        {row.choices && (
+          <span className="stack__choices" role="group" aria-label={`${row.label} option`}>
+            {row.choices.map((choice) => (
+              <button
+                key={choice.id}
+                type="button"
+                aria-pressed={choice.id === row.chosen}
+                onClick={() => row.choose?.(choice.id)}
+              >
+                {choice.label}
+              </button>
+            ))}
+          </span>
+        )}
+        {row.command !== undefined ? <code title={row.command}>{row.command}</code> : <span>{row.note}</span>}
+      </span>
+      {row.command === undefined && row.file === undefined && row.href === undefined ? null : row.command !== undefined ? (
+        <button
+          type="button"
+          className="stack__action"
+          onClick={() => copy(row.command!)}
+          aria-label={copied ? "Copied" : `Copy ${row.label} command`}
+          title={copied ? "Copied" : "Copy"}
+        >
+          {copied ? <CheckIcon /> : <CopyIcon />}
+        </button>
+      ) : row.href !== undefined ? (
+        <a
+          className="stack__action stack__action--primary"
+          href={row.href}
+          aria-label={row.actionLabel ?? `Open ${row.label}`}
+          title={row.external ? "Open App Store" : "Open"}
+        >
+          {row.external ? <ExternalIcon /> : <ArrowRightIcon />}
+        </a>
+      ) : (
+        <a
+          className="stack__action stack__action--primary"
+          href={row.file}
+          aria-label={`Download ${row.label}${row.note ? ` (${row.note})` : ""}`}
+          title="Download"
+        >
+          <DownloadIcon />
+        </a>
+      )}
     </div>
   )
 }
 
-function Button({ href, mark, children }: { href: string; mark: ReactNode; children: ReactNode }) {
-  return (
-    <m.a className="download" href={href} whileHover={{ y: -1 }} whileTap={{ scale: 0.985 }}>
-      {mark}
-      <span>{children}</span>
-      <span className="download__arrow" aria-hidden="true">
-        {"\u2193"}
-      </span>
-    </m.a>
-  )
-}
-
-function SendLink() {
-  const [copied, copy] = useCopy()
-  const send = () => {
-    const url = location.origin + import.meta.env.BASE_URL
-    if (navigator.share) {
-      void navigator.share({ title: "Hex", text: "Voice dictation for Mac, Windows, and Linux", url }).catch(() => {})
-    } else {
-      copy(url)
+// Places the selected-tab pill (`.install__os::before`) under the chosen tab.
+// Until the first measurement the selected tab paints its own background, so
+// the prerendered page and a page without scripts still show the selection.
+// The pill slides only after a click (`data-animate`), so the OS picked from
+// the user agent on load doesn't animate in from macOS.
+function useTabIndicator(list: RefObject<HTMLDivElement | null>, selected: Os) {
+  useLayoutEffect(() => {
+    const element = list.current
+    if (!element) return
+    const place = () => {
+      const tab = element.querySelector<HTMLElement>('[aria-selected="true"]')
+      if (!tab) return
+      element.style.setProperty("--tab-x", `${tab.offsetLeft}px`)
+      element.style.setProperty("--tab-width", `${tab.offsetWidth}px`)
+      element.dataset.measured = ""
     }
-  }
-  return (
-    <m.button type="button" className="download" onClick={send} whileTap={{ scale: 0.985 }}>
-      <ShareMark />
-      <span>{copied ? "Link copied" : "Send yourself the link"}</span>
-      <span aria-hidden="true" />
-    </m.button>
-  )
+    place()
+    // Tab widths change when Inter finishes loading or the viewport resizes.
+    const observer = new ResizeObserver(place)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [list, selected])
 }
 
-const WINDOWS_NOTE =
-  "The installer isn\u2019t code-signed yet, so Windows may say it protected your PC. Choose More info, then Run anyway."
-
-function Primary({ platform }: { platform: Platform }) {
-  switch (platform) {
-    case "mac":
-      return (
-        <>
-          <Button href={RELEASE.mac.url} mark={<AppleMark />}>
-            Download for Mac
-          </Button>
-          <p className="requirements">
-            Version {RELEASE.mac.version}
-            {SEP}Apple silicon{SEP}macOS 15 or later
-          </p>
-        </>
-      )
-    case "mac-intel":
-      return (
-        <>
-          <span className="download download--disabled" aria-disabled="true">
-            <AppleMark />
-            <span>Download for Mac</span>
-            <span aria-hidden="true" />
-          </span>
-          <p className="requirements">Hex needs a Mac with Apple silicon and macOS 15 or later.</p>
-        </>
-      )
-    case "windows-x64":
-    case "windows-arm64": {
-      const arm = platform === "windows-arm64"
-      const build = arm ? RELEASE.windowsArm64 : RELEASE.windowsX64
-      return (
-        <>
-          <Button href={build.url} mark={<WindowsMark />}>
-            Download for Windows
-          </Button>
-          <p className="requirements">
-            Version {build.version}
-            {SEP}Windows 10 or 11{SEP}
-            {arm ? "ARM64" : "x64"}
-            {SEP}beta
-          </p>
-          <p className="download-note">{WINDOWS_NOTE}</p>
-        </>
-      )
-    }
-    case "linux":
-      return (
-        <>
-          <Command text={RELEASE.linux.command} label="Install command for Linux" />
-          <p className="requirements">
-            Version {RELEASE.linux.version}
-            {SEP}x86_64 Arch Linux{SEP}glibc 2.44 or later{SEP}beta
-          </p>
-          <p className="download-note">
-            Paste it into a terminal. The installer checks the signed release, needs no root, and adds Hex to your app
-            launcher.
-          </p>
-        </>
-      )
-    case "mobile":
-      return (
-        <>
-          <SendLink />
-          <p className="requirements">Hex runs on Mac, Windows, and Linux computers.</p>
-        </>
-      )
-  }
-}
-
-interface Row {
-  key: string
-  mark: ReactNode
-  name: string
-  detail: string
+// Every OS, architecture, and package for a visitor without scripts, because
+// the tabs and the switches inside a row are buttons. It is hidden whenever
+// scripts run; index.html's <noscript> stylesheet shows it and hides the
+// switcher.
+interface PlainRow {
+  label: string
+  note?: string
+  file?: string
   href?: string
+  linkLabel?: string
+  accessibleName?: string
   command?: string
+  // The architecture a download is for, read into its accessible name.
+  arch?: string
 }
 
-function rows(platform: Platform): Row[] {
-  const all: (Row & { platforms: Platform[] })[] = [
-    {
-      key: "mac",
-      platforms: ["mac", "mac-intel"],
-      mark: <AppleMark />,
-      name: "Mac",
-      detail: "Apple silicon, macOS 15 or later",
-      href: RELEASE.mac.url,
-    },
-    {
-      key: "homebrew",
-      platforms: [],
-      mark: <AppleMark />,
-      name: "Homebrew",
-      detail: "Mac",
-      command: RELEASE.homebrew,
-    },
-    {
-      key: "windows-x64",
-      platforms: ["windows-x64"],
-      mark: <WindowsMark />,
-      name: "Windows x64",
-      detail: "Needs a GPU driver with Vulkan",
-      href: RELEASE.windowsX64.url,
-    },
-    {
-      key: "windows-arm64",
-      platforms: ["windows-arm64"],
-      mark: <WindowsMark />,
-      name: "Windows ARM64",
-      detail: "Snapdragon PCs",
-      href: RELEASE.windowsArm64.url,
-    },
-    {
-      key: "linux",
-      platforms: ["linux"],
-      mark: <LinuxMark />,
-      name: "Linux",
-      detail: "x86_64 Arch, glibc 2.44 or later",
-      command: RELEASE.linux.command,
-    },
-  ]
-  return all.filter((row) => !row.platforms.includes(platform))
+const PLAIN_OSES: { id: Os; label: string; rows: PlainRow[] }[] = [
+  {
+    id: "mac",
+    label: "macOS",
+    rows: [
+      { label: "Download", note: "Apple silicon, macOS 15 or later", file: RELEASE.mac.url },
+      { label: "Homebrew", command: RELEASE.homebrew },
+    ],
+  },
+  {
+    id: "windows",
+    label: "Windows",
+    rows: [
+      { label: "Installer x64", arch: "x64", file: RELEASE.windowsX64.url },
+      { label: "Installer ARM64", arch: "ARM64", file: RELEASE.windowsArm64.url },
+      { label: "PowerShell", command: RELEASE.windows.command },
+    ],
+  },
+  {
+    id: "linux",
+    label: "Linux",
+    rows: [
+      { label: "Script", command: RELEASE.linux.command },
+      { label: "Debian x64", command: RELEASE.linux.deb.x64 },
+      { label: "Debian ARM64", command: RELEASE.linux.deb.arm64 },
+      { label: "Fedora x64", command: RELEASE.linux.rpm.x64 },
+      { label: "Fedora ARM64", command: RELEASE.linux.rpm.arm64 },
+      ...(RELEASE.linux.aur === undefined ? [] : [{ label: "AUR", command: RELEASE.linux.aur }]),
+      { label: "Nix", command: RELEASE.nix },
+      { label: "Binary x64", arch: "x64", file: RELEASE.linux.binary.x64 },
+      { label: "Binary ARM64", arch: "ARM64", file: RELEASE.linux.binary.arm64 },
+    ],
+  },
+  {
+    id: "mobile",
+    label: "Mobile",
+    rows: [
+      {
+        label: "iOS",
+        note: "App Store, iOS 18 or later",
+        href: IOS_PATH,
+        linkLabel: "App Store",
+        accessibleName: "Get Hex for iOS on the App Store",
+      },
+      {
+        label: "Android",
+        note: "Hex Preview APK, Android 12 or later",
+        href: ANDROID_PATH,
+        linkLabel: "Hex Preview",
+        accessibleName: "Get Hex Preview for Android",
+      },
+    ],
+  },
+]
+
+// "Download Hex for Windows x64", and just macOS without an architecture.
+function downloadName(platform: string, arch: string | undefined): string {
+  return arch === undefined ? `Download Hex for ${platform}` : `Download Hex for ${platform} ${arch}`
 }
 
-export default function Download({ platform }: { platform: Platform }) {
+function PlainInstall() {
   return (
-    <div className="hero__action" data-avoid>
-      <Primary platform={platform} />
-      <details className="platforms">
-        <summary>Other platforms</summary>
-        <ul>
-          {rows(platform).map((row) => (
-            <li key={row.key} className="platform">
-              {row.mark}
-              <span className="platform__name">{row.name}</span>
-              <span className="platform__detail">{row.detail}</span>
-              {row.href && (
-                <a className="platform__link" href={row.href}>
-                  Download
-                </a>
-              )}
-              {row.command && <Command text={row.command} label={`Install command for ${row.name}`} />}
-            </li>
-          ))}
-          <li className="platform platform--github">
-            <a href={RELEASE.github}>Every {RELEASE.mac.version} download on GitHub</a>
-          </li>
-        </ul>
-      </details>
+    <div className="install__plain">
+      <p className="install__plain-note">JavaScript is off, so every platform is listed.</p>
+      {PLAIN_OSES.map((platform) => {
+        const heading = `install-plain-${platform.id}`
+        return (
+          <section key={platform.id} className="stack" aria-labelledby={heading}>
+            <h2 className="stack__title" id={heading}>
+              {platform.label}
+            </h2>
+            {platform.rows.map((row) => (
+              <div key={row.label} className="stack__row">
+                <span className="stack__label">{row.label}</span>
+                <span className="stack__value">
+                  {row.command === undefined ? (
+                    <>
+                      {row.note !== undefined && <span>{row.note}</span>}
+                      <a
+                        className="stack__link"
+                        href={row.href ?? row.file}
+                        aria-label={row.accessibleName ?? downloadName(platform.label, row.arch)}
+                      >
+                        {row.linkLabel ?? "Download"}
+                      </a>
+                    </>
+                  ) : (
+                    <code title={row.command}>{row.command}</code>
+                  )}
+                </span>
+              </div>
+            ))}
+          </section>
+        )
+      })}
+    </div>
+  )
+}
+
+export default function Download({
+  platform,
+  os,
+  onChooseOs,
+}: {
+  platform: Platform
+  // The selected tab is the page's, so the hero's key and copy follow it.
+  os: Os
+  onChooseOs(os: Os): void
+}) {
+  const [chosenArch, setArch] = useState<Arch>()
+  const arch = chosenArch ?? archOf(platform)
+  const [pkg, setPkg] = useState<Package>("deb")
+  const choices = { arch, setArch, pkg, setPkg }
+  const tabs = useRef<HTMLDivElement>(null)
+  useTabIndicator(tabs, os)
+
+  return (
+    <div className="hero__action install" data-avoid>
+      <div className="install__os" role="tablist" aria-label="Operating system" ref={tabs}>
+        {OSES.map((entry) => (
+          <button
+            key={entry.id}
+            id={`install-tab-${entry.id}`}
+            type="button"
+            role="tab"
+            aria-selected={entry.id === os}
+            aria-controls={`install-panel-${entry.id}`}
+            onClick={() => {
+              if (tabs.current) tabs.current.dataset.animate = ""
+              onChooseOs(entry.id)
+            }}
+          >
+            {entry.mark}
+            <span>{entry.label}</span>
+          </button>
+        ))}
+      </div>
+      {/* Every OS's stack shares one grid cell, so the tallest reserves the
+          height and switching tabs never moves the page. */}
+      <div className="install__panels">
+        {OSES.map((entry) => (
+          <div
+            key={entry.id}
+            id={`install-panel-${entry.id}`}
+            className="stack"
+            role="tabpanel"
+            aria-labelledby={`install-tab-${entry.id}`}
+            data-active={entry.id === os ? "" : undefined}
+          >
+            {rows(entry.id, platform === "mac-intel", choices).map((row) => (
+              <StackRow key={row.label} row={row} />
+            ))}
+          </div>
+        ))}
+      </div>
+      <PlainInstall />
     </div>
   )
 }

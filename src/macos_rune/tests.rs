@@ -1,9 +1,75 @@
 //! Runtime request/scheduling regressions; no native model loading or settings writes.
 
+use super::runtime::Runtime;
 use super::*;
-use crate::app_settings::{KeyboardModelChoice, KeyboardModelSwitching};
+use crate::app_settings::{DictationMode, KeyboardModelChoice, KeyboardModelSwitching};
+// `Request` moved beside `ShortcutTarget` into `macos_rune/request.rs`, so the
+// runtime's own imports no longer name the model IDs and selections these
+// tests build.
+use crate::transcription::models::{TranscriptionModelId, TranscriptionSelection};
+use crate::transcription::preparation::TranscriptionPreparation;
 
 const WAIT: Duration = Duration::from_secs(3);
+
+/// The pump ticks every frame only while the HUD animates; otherwise it
+/// idles and senders wake it (#1378).
+#[test]
+fn the_pump_idles_unless_the_hud_animates() {
+    assert!(pump_interval(true) < 0.02);
+    assert!(pump_interval(false) >= 0.2);
+}
+
+/// ⌘Tab back to Hex opens its closed window (#1298), but never for a
+/// menu-bar-only Hex, an overlay that took the keyboard, or an open window.
+#[test]
+fn switching_to_hex_opens_its_closed_window() {
+    assert!(reopen_on_activation(true, false, false));
+    assert!(!reopen_on_activation(false, false, false));
+    assert!(!reopen_on_activation(true, true, false));
+    assert!(!reopen_on_activation(true, false, true));
+}
+
+/// Setup or a missing menu-bar item always opens the window; otherwise a
+/// shown Dock icon opens it unless macOS started Hex at login (#1321), and a
+/// hidden one never does. `hex app --hidden` opens it only without the
+/// menu-bar item.
+#[test]
+fn login_item_launch_starts_without_the_window() {
+    for setup_ready in [false, true] {
+        for onboarding_completed in [false, true] {
+            for status_item_available in [false, true] {
+                for show_dock_icon in [false, true] {
+                    let ready = setup_ready && onboarding_completed && status_item_available;
+                    let launch = LaunchWindow::decide(
+                        false,
+                        show_dock_icon,
+                        setup_ready,
+                        onboarding_completed,
+                        status_item_available,
+                    );
+                    assert_eq!(launch.opens(true), !ready, "{launch:?} at login");
+                    assert_eq!(
+                        launch.opens(false),
+                        !ready || show_dock_icon,
+                        "{launch:?} opened by hand"
+                    );
+                    let hidden = LaunchWindow::decide(
+                        true,
+                        show_dock_icon,
+                        setup_ready,
+                        onboarding_completed,
+                        status_item_available,
+                    );
+                    assert_eq!(
+                        hidden.opens(false),
+                        !status_item_available,
+                        "{hidden:?} hidden"
+                    );
+                }
+            }
+        }
+    }
+}
 
 /// Hold each preparation until released, observing its exact request and cancellation.
 struct Fixture {
@@ -20,7 +86,7 @@ impl Fixture {
         let releases = Mutex::new(releases);
         let (finish, finished) = mpsc::channel();
         let preparation = TranscriptionPreparation::with_prepare(Arc::new(
-            move |selection, installed_only, cancelled, _| {
+            move |selection, installed_only, cancelled, _, _| {
                 start.send((selection.clone(), installed_only)).unwrap();
                 releases
                     .lock()
@@ -31,17 +97,28 @@ impl Fixture {
                 Ok(())
             },
         ));
+        let (hud, _hud_events) = crate::dictation::indicator::channel();
         Self {
             runtime: Runtime {
-                keyboard_switcher: crate::keyboard_model_switching::Switcher::new(
+                keyboard_switcher: crate::transcription::keyboard_model_switching::Switcher::new(
                     settings.keyboard_model_switching.clone(),
                     Some("ABC".into()),
                 ),
+                app_switcher: crate::transcription::app_model_switching::Switcher::new(
+                    settings.labs.app_model_switching,
+                    None,
+                ),
                 settings,
                 preparation,
-                automatic_preparation: false,
+                automatic_preparation: None,
+                pending_swap: None,
+                hud,
                 recognition_start: None,
                 listener_failure: Default::default(),
+                event_reader: crate::desktop::events::EventReader::open(""),
+                activity: crate::desktop::activity::DesktopActivity::default(),
+                last_completed_at: None,
+                started_at: 0,
             },
             started,
             release,
@@ -57,6 +134,20 @@ impl Fixture {
     fn due(&mut self) {
         self.runtime
             .tick_at(Instant::now() + Duration::from_secs(1));
+    }
+
+    /// Feeds one foreground read to the app switcher.
+    fn app(&mut self, application: Option<&str>, due: bool) {
+        let now = Instant::now()
+            + if due {
+                Duration::from_secs(1)
+            } else {
+                Duration::ZERO
+            };
+        self.runtime.follow_app(
+            crate::transcription::app_model_switching::Observation::frontmost(application, None),
+            now,
+        );
     }
 
     fn started(&self) -> (TranscriptionSelection, bool) {
@@ -154,7 +245,6 @@ fn a_mapping_to_the_current_model_in_another_language_switches_the_language() {
     settings.transcription = TranscriptionSelection {
         model: TranscriptionModelId::ParakeetV3,
         language: "en".into(),
-        recognition_hints: String::new(),
     };
     let mut fixture = Fixture::new(settings);
     fixture.source("Spanish");
@@ -168,11 +258,82 @@ fn a_mapping_to_the_current_model_in_another_language_switches_the_language() {
 }
 
 #[test]
-fn hex_model_use_with_the_current_model_and_language_loads_nothing() {
+fn a_modes_speech_choice_switches_when_its_app_comes_to_the_front() {
+    let mut settings = AppSettings::default();
+    settings.labs.app_model_switching = true;
+    settings.dictation_processing.modes = vec![DictationMode {
+        name: "Spanish".into(),
+        applications: vec!["Notes".into()],
+        speech: Some(KeyboardModelChoice {
+            model: TranscriptionModelId::ParakeetV3,
+            language: "es".into(),
+        }),
+        ..DictationMode::default()
+    }];
+    let mut fixture = Fixture::new(settings);
+    fixture.app(Some("Notes"), false);
+    assert!(
+        fixture.started.try_recv().is_err(),
+        "the switch started before its debounce"
+    );
+    fixture.app(Some("Notes"), true);
+    let (selection, installed_only) = fixture.started();
+    assert_eq!(
+        (selection.model, selection.language.as_str(), installed_only),
+        (TranscriptionModelId::ParakeetV3, "es", true)
+    );
+    fixture.release();
+}
+
+#[test]
+fn hexs_own_window_applies_nothing_and_an_edit_waits_for_another_app() {
+    let mut settings = AppSettings::default();
+    settings.labs.app_model_switching = true;
+    settings.dictation_processing.default_mode.speech = Some(KeyboardModelChoice {
+        model: TranscriptionModelId::ParakeetV3,
+        language: "es".into(),
+    });
+    let mut fixture = Fixture::new(settings);
+    // Hex's own window names no mode, even though Global matches every app.
+    fixture.app(None, true);
+    assert!(
+        fixture.started.try_recv().is_err(),
+        "Hex's own window switched the model"
+    );
+    // Editing Global while Hex is in front changes nothing yet.
+    fixture
+        .runtime
+        .settings
+        .dictation_processing
+        .default_mode
+        .speech = Some(KeyboardModelChoice {
+        model: TranscriptionModelId::WhisperLargeV3Turbo,
+        language: "fr".into(),
+    });
+    fixture.app(None, true);
+    assert!(fixture.started.try_recv().is_err());
+    // The next app in front applies the edited choice after its debounce.
+    fixture.app(Some("Finder"), false);
+    assert!(
+        fixture.started.try_recv().is_err(),
+        "the switch started before its debounce"
+    );
+    fixture.app(Some("Finder"), true);
+    let (selection, installed_only) = fixture.started();
+    assert_eq!(
+        (selection.model, selection.language.as_str(), installed_only),
+        (TranscriptionModelId::WhisperLargeV3Turbo, "fr", true)
+    );
+    fixture.release();
+}
+
+#[test]
+fn hex_model_use_with_the_current_model_and_language_loads_nothing_when_its_file_is_missing() {
     let mut fixture = Fixture::new(AppSettings::default());
-    let mut same = fixture.runtime.settings.transcription.clone();
-    same.recognition_hints = "Only hints differ".into();
+    let same = fixture.runtime.settings.transcription.clone();
     fixture.runtime.handle(Request::UseInstalledSelection(same));
+    // Only an installed file has a check to run; an absent one has nothing
+    // to load, as before.
     assert_eq!(fixture.runtime.preparation.status().model, None);
 }
 
@@ -188,7 +349,6 @@ fn input_source_choices_use_installed_only_preparation_and_manual_choices_supers
     let manual = TranscriptionSelection {
         model: TranscriptionModelId::WhisperLargeV3Turbo,
         language: "de".into(),
-        recognition_hints: "Kit".into(),
     };
     fixture
         .runtime
@@ -254,7 +414,6 @@ fn a_due_source_choice_supersedes_manual_preparation_even_for_the_current_model(
         settings.transcription = TranscriptionSelection {
             model: TranscriptionModelId::ParakeetUnifiedEnglish,
             language: "en".into(),
-            recognition_hints: String::new(),
         };
         let mut fixture = Fixture::new(settings);
         fixture.start_manual();

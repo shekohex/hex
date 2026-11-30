@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
+import { setGlow } from "./glow"
 
 // The hero show lives in ./shout (plain JS, WebGPU with a Canvas 2D fallback). The prerendered
 // page shows a still of the idle head; the engine loads when the browser is idle or the visitor
@@ -7,8 +8,8 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
 type Engine = {
   renderer: string
   pressKey?(pressed: boolean, rect?: DOMRect | null): void
-  explodeKey?(rect?: DOMRect | null): void
-  start(options: { context: AudioContext | null; muted: boolean; keyRect?: DOMRect | null }): Promise<void>
+  explodeKey?(rect?: DOMRect | null, key?: string): void
+  start(options: { context: AudioContext | null; muted: boolean; keyRect?: DOMRect | null; key?: string }): Promise<void>
   setMuted(muted: boolean, context?: AudioContext | null): void
   destroy(): void
 }
@@ -78,27 +79,36 @@ export function useShout(root: RefObject<HTMLElement | null>, canvas: RefObject<
   useEffect(() => () => live.current?.destroy(), [])
 
   const context = useRef<AudioContext | null>(null)
+  // Building an AudioContext blocks the main thread for tens of milliseconds, so it is made when the
+  // visitor reaches for the key; the click still resumes it, inside the gesture.
+  const intent = useCallback(() => {
+    if (!readMuted()) context.current ??= newContext()
+    void load()
+  }, [load])
+
   const pressKey = useCallback((down: boolean, el?: HTMLElement | null) => {
     live.current?.pressKey?.(down, el?.getBoundingClientRect() ?? null)
   }, [])
 
   // Must run inside the click: that gesture is what lets the browser play audio.
   const start = useCallback(
-    (el?: HTMLElement | null) => {
+    (el?: HTMLElement | null, key = "option") => {
       if (phase === "starting" || phase === "started") return
       const quiet = readMuted()
       if (!quiet) context.current ??= newContext()
-      void context.current?.resume()
+      const resumed = context.current?.resume()
       const keyRect = el?.getBoundingClientRect() ?? null
       setPhase("starting")
       if (live.current && !reduced.current) {
         root.current?.setAttribute("data-key-exploded", "")
-        live.current.explodeKey?.(keyRect)
+        live.current.explodeKey?.(keyRect, key)
       }
       void load().then(async (e) => {
         if (!e) return setPhase("idle")
         if (!reduced.current) root.current?.setAttribute("data-key-exploded", "")
-        await e.start({ context: context.current, muted: quiet, keyRect })
+        // A context made before the gesture is still suspended; the engine only sounds once it runs.
+        if (resumed && context.current?.state !== "running") await Promise.race([resumed.catch(() => {}), new Promise((r) => setTimeout(r, 250))])
+        await e.start({ context: context.current, muted: quiet, keyRect, key })
         setPhase("started")
       })
     },
@@ -118,15 +128,19 @@ export function useShout(root: RefObject<HTMLElement | null>, canvas: RefObject<
     live.current?.setMuted(next, context.current)
   }, [muted])
 
-  return { phase, muted, start, load, pressKey, toggleMuted }
+  return { phase, muted, start, intent, pressKey, toggleMuted }
 }
 
 export function OptionKey({
+  os,
   phase,
   onStart,
   onIntent,
   onPress,
 }: {
+  // The hero's key names the selected OS's shortcut: Option on the Mac (and
+  // Mobile), Alt on Windows, and Alt+Space on Linux, which binds no modifier alone.
+  os: "mac" | "windows" | "linux" | "mobile"
   phase: Phase
   onStart(el?: HTMLElement | null): void
   onIntent(): void
@@ -135,6 +149,42 @@ export function OptionKey({
   const ref = useRef<HTMLButtonElement>(null)
   const [pressed, setPressed] = useState(false)
   const gone = phase === "started"
+  // The glow pulses (./glow.ts) from here until the show's engine draws the head and takes it over. A timer waits
+  // out each 1/30 s and the value is set in the next frame callback, so it lands on that vsync's frame.
+  const pulsing = phase === "idle"
+  useEffect(() => {
+    const el = ref.current
+    if (!el || !pulsing || matchMedia("(prefers-reduced-motion: reduce)").matches) return
+    let timer = 0
+    let raf = 0
+    let onScreen = true
+    const frame = (now: number) => {
+      raf = 0
+      setGlow(el, now)
+      // A frame and a half early: asked for from idle, a frame's slot is already under way (see shout/main.js).
+      if (!document.hidden && onScreen) timer = window.setTimeout(next, 1000 / 30 - 10)
+    }
+    const next = () => {
+      timer = 0
+      raf = requestAnimationFrame(frame)
+    }
+    const resume = () => {
+      if (!timer && !raf && !document.hidden && onScreen) next()
+    }
+    const io = new IntersectionObserver(([e]) => {
+      onScreen = e.isIntersecting
+      resume()
+    })
+    io.observe(el)
+    document.addEventListener("visibilitychange", resume)
+    next()
+    return () => {
+      clearTimeout(timer)
+      cancelAnimationFrame(raf)
+      io.disconnect()
+      document.removeEventListener("visibilitychange", resume)
+    }
+  }, [pulsing])
 
   const setDown = (down: boolean) => {
     setPressed(down)
@@ -180,10 +230,22 @@ export function OptionKey({
       <span className="keycap__well" aria-hidden="true" />
       <span className="keycap__cap" aria-hidden="true">
         <span className="keycap__dish">
-          <svg viewBox="0 0 24 18" className="keycap__glyph">
-            <path d="M2.5 3.5h5.2l6.2 11h7.6M14.2 3.5h7.3" />
-          </svg>
-          <span className="keycap__label">option</span>
+          {(os === "mac" || os === "mobile") && (
+            <svg viewBox="0 0 24 18" className="keycap__glyph">
+              <path d="M2.5 3.5h5.2l6.2 11h7.6M14.2 3.5h7.3" />
+            </svg>
+          )}
+          <span className="keycap__label">
+            {os === "linux" ? (
+              <>
+                alt<span className="keycap__chord">+ space</span>
+              </>
+            ) : os === "windows" ? (
+              "alt"
+            ) : (
+              "option"
+            )}
+          </span>
         </span>
       </span>
       <span className="keycap__hint" aria-hidden="true">

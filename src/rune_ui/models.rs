@@ -1,7 +1,8 @@
-//! The OpenCode model catalog and the model and thinking pickers that Voice
-//! Action and each mode's rewriting share: the catalog loads off the UI
-//! thread, a missing or V1-only OpenCode is retried at a coarse interval, failures
-//! wait for an explicit retry, and choosing a model also picks its
+//! The OpenCode model catalog and the model and thinking pickers that each
+//! mode's rewriting uses, and Meetings › Settings' summary model picker:
+//! the catalog loads off the UI thread only while a pane that uses it shows,
+//! a stopped OpenCode is looked for again at a coarse interval, failures
+//! wait for an explicit retry, and choosing a mode's model also picks its
 //! recommended thinking variant.
 
 use std::sync::mpsc::Receiver;
@@ -16,29 +17,40 @@ use super::controls::{ButtonKind, Paint, button, setting_row};
 use super::modes::Selection;
 use super::{Menu, Ui};
 use crate::app_settings::AppSettings;
-use crate::desktop_i18n::{tr, tr_fill};
-use crate::dictation_processor::{ModelCatalog, ModelChoice};
-use crate::opencode_catalog::{
-    ModelCatalogState, OPENCODE_INSTALL_RETRY_INTERVAL, OpenCodeFeature, model_presentation,
-    model_variants, open_opencode_beta_docs, opencode_unavailable_copy, provider_label,
+use crate::desktop::i18n::{tr, tr_fill};
+use crate::desktop::opencode_catalog::{
+    ModelCatalogState, ModelDefault, OPENCODE_RETRY_INTERVAL, OpenCodeFeature, model_presentation,
+    model_variants, open_opencode_docs, opencode_unavailable_copy, provider_label,
     start_model_catalog_load,
 };
+use crate::dictation::processor::{ModelCatalog, ModelChoice};
 
 const MODEL_FIELD_WIDTH: f32 = 240.0;
 
 /// Which setting a picker edits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Target {
-    VoiceAction,
     Mode(Selection),
+    /// `meetings.opencode_model` (Meetings › Settings › Summaries): no
+    /// thinking variant, and its default entry clears it, so OpenCode's own
+    /// default model writes them.
+    MeetingSummary,
 }
+
+/// The meeting summary picker's default entry, and the field while it is
+/// chosen.
+pub(super) const SUMMARY_AUTOMATIC: &str = "OpenCode's default model";
 
 pub(super) struct Models {
     state: ModelCatalogState,
     receiver: Option<Receiver<ModelCatalogState>>,
-    retry_at: Instant,
+    /// When to look for OpenCode next; `None` until a pane first wants it.
+    retry_at: Option<Instant>,
     /// The model popover: open, its search, and its highlight.
     pub(super) picker: ComboboxState,
+    /// Whether the popover was open at the last poll, so opening it reads
+    /// the catalog again.
+    picker_was_open: bool,
 }
 
 impl Default for Models {
@@ -46,34 +58,39 @@ impl Default for Models {
         Self {
             state: ModelCatalogState::Loading,
             receiver: None,
-            retry_at: Instant::now(),
+            retry_at: None,
             picker: ComboboxState::default(),
+            picker_was_open: false,
         }
     }
 }
 
 impl Models {
-    pub(super) fn load() -> Self {
-        let mut models = Self::default();
-        models.start_load();
-        models
-    }
-
     fn start_load(&mut self) {
-        self.retry_at = Instant::now() + OPENCODE_INSTALL_RETRY_INTERVAL;
+        self.retry_at = Some(Instant::now() + OPENCODE_RETRY_INTERVAL);
         self.receiver = Some(start_model_catalog_load());
     }
 
     /// Opens the model popover with its search focused, as pressing the
     /// field does.
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn open_picker(&mut self) {
-        self.picker.open = true;
-        self.picker.search.focused = true;
+        let _ = self
+            .picker
+            .step(rune_kit::ComboboxEvent::Toggle { current: None });
     }
 
-    /// Adopts a finished load; retries a missing or V1-only OpenCode now
-    /// and then.
-    pub(super) fn poll(&mut self, live: bool) -> bool {
+    /// Adopts a finished load. While `wanted` (a pane that uses the catalog
+    /// shows), loads it the first time and looks for a stopped OpenCode
+    /// now and then; otherwise touches nothing.
+    pub(super) fn poll(&mut self, wanted: bool) -> bool {
+        let opened = self.picker.is_open() && !self.picker_was_open;
+        self.picker_was_open = self.picker.is_open();
+        // Opening the picker reads the catalog again, keeping the models it
+        // shows until the new list arrives.
+        if wanted && opened && self.receiver.is_none() {
+            self.start_load();
+        }
         if let Some(receiver) = &self.receiver {
             let Ok(state) = receiver.try_recv() else {
                 return false;
@@ -82,13 +99,11 @@ impl Models {
             self.receiver = None;
             return true;
         }
-        if live
-            && matches!(
-                self.state,
-                ModelCatalogState::Missing | ModelCatalogState::NeedsV2
-            )
-            && Instant::now() >= self.retry_at
-        {
+        let due = match self.retry_at {
+            None => true,
+            Some(at) => matches!(self.state, ModelCatalogState::NotRunning) && Instant::now() >= at,
+        };
+        if wanted && due {
             self.start_load();
         }
         false
@@ -100,10 +115,6 @@ impl Models {
         }
         self.state = ModelCatalogState::Loading;
         self.start_load();
-    }
-
-    pub(super) fn checking(&self) -> bool {
-        matches!(self.state, ModelCatalogState::Loading)
     }
 
     pub(super) fn available(&self) -> bool {
@@ -157,6 +168,7 @@ impl Models {
 
     /// [`Models::fixture`] with as many models as OpenCode lists with
     /// several providers signed in, more than fit in the window.
+    #[cfg(all(test, target_os = "linux"))]
     pub(super) fn fixture_long() -> Self {
         let mut models = Self::fixture();
         if let ModelCatalogState::Loaded(catalog) = &mut models.state {
@@ -178,16 +190,25 @@ impl Models {
         models
     }
 
-    pub(super) fn fixture_missing() -> Self {
-        Self {
-            state: ModelCatalogState::Missing,
-            ..Self::default()
+    /// [`Models::fixture`] listing only a model Hex doesn't recommend, so an
+    /// unset key really gets OpenCode's own default.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn fixture_unranked() -> Self {
+        let mut models = Self::fixture();
+        if let ModelCatalogState::Loaded(catalog) = &mut models.state {
+            catalog
+                .models
+                .retain(|choice| choice.key == "opencode/grok-code");
+            catalog.default_key = Some("opencode/grok-code".into());
+            catalog.default_name = Some("Grok Code Fast".into());
         }
+        models
     }
 
-    pub(super) fn fixture_v1() -> Self {
+    pub(super) fn fixture_not_running() -> Self {
         Self {
-            state: ModelCatalogState::NeedsV2,
+            state: ModelCatalogState::NotRunning,
+            retry_at: Some(Instant::now() + OPENCODE_RETRY_INTERVAL),
             ..Self::default()
         }
     }
@@ -195,14 +216,21 @@ impl Models {
 
 fn selected(settings: &AppSettings, target: Target) -> (Option<&str>, Option<&str>) {
     match target {
-        Target::VoiceAction => (
-            settings.voice_action.model.as_deref(),
-            settings.voice_action.variant.as_deref(),
-        ),
         Target::Mode(selection) => {
-            let processing = &super::modes::mode(settings, selection).post_processing;
+            let Some(mode) = super::modes::mode(settings, selection) else {
+                return (None, None);
+            };
+            let processing = &mode.post_processing;
             (processing.model.as_deref(), processing.variant.as_deref())
         }
+        Target::MeetingSummary => (
+            settings
+                .meetings
+                .opencode_model
+                .as_deref()
+                .filter(|model| !model.trim().is_empty()),
+            None,
+        ),
     }
 }
 
@@ -213,15 +241,15 @@ fn set_model(
     variant: Option<String>,
 ) {
     match target {
-        Target::VoiceAction => {
-            settings.voice_action.model = model;
-            settings.voice_action.variant = variant;
-        }
         Target::Mode(selection) => {
-            let processing = &mut super::modes::mode_mut(settings, selection).post_processing;
+            let Some(mode) = super::modes::mode_mut(settings, selection) else {
+                return;
+            };
+            let processing = &mut mode.post_processing;
             processing.model = model;
             processing.variant = variant;
         }
+        Target::MeetingSummary => settings.meetings.opencode_model = model,
     }
 }
 
@@ -267,8 +295,7 @@ fn close_menu(ui: &mut Ui) {
 fn status(models: &Models) -> String {
     match &models.state {
         ModelCatalogState::Loading => tr("Loading OpenCode…").into(),
-        ModelCatalogState::Missing => tr("OpenCode beta required").into(),
-        ModelCatalogState::NeedsV2 => tr("Requires OpenCode V2").into(),
+        ModelCatalogState::NotRunning => tr("OpenCode isn't running").into(),
         ModelCatalogState::Failed(error) => tr_fill("OpenCode models unavailable: {}", error),
         ModelCatalogState::Loaded(catalog) => {
             tr_fill("{} available models", &catalog.models.len().to_string())
@@ -279,7 +306,19 @@ fn status(models: &Models) -> String {
 /// The model row (and the thinking row when the model has variants).
 pub(super) fn rows(ui: &Ui, p: Paint, target: Target, layer: &mut Vec<El>) -> Vec<El> {
     let (model, variant) = selected(&ui.settings, target);
-    let presentation = model_presentation(&ui.models.state, model);
+    let meeting = target == Target::MeetingSummary;
+    // An unset meeting summary uses OpenCode's own default model, so the field
+    // names that instead of a mode's automatic or default presentation.
+    let presentation = if meeting && model.is_none() {
+        None
+    } else {
+        model_presentation(&ui.models.state, model)
+    };
+    let field_label = if meeting {
+        tr("Summary model")
+    } else {
+        tr("OpenCode model")
+    };
     let c = &p.k.c;
     let mut field = row()
         .key("model-value")
@@ -311,11 +350,21 @@ pub(super) fn rows(ui: &Ui, p: Paint, target: Target, layer: &mut Vec<El>) -> Ve
                     .font(p.k.ty.small)
                     .color(p.muted()),
             )
-            .children(
-                presentation
-                    .is_default
-                    .then(|| Badge::new(tr("Default")).build(p.k)),
-            ),
+            .children(presentation.default.map(|default| {
+                Badge::new(match default {
+                    ModelDefault::Automatic => tr("Automatic"),
+                    ModelDefault::OpenCode => tr("Default"),
+                })
+                .build(p.k)
+            })),
+        None if meeting => field.child(
+            text(tr(SUMMARY_AUTOMATIC))
+                .key("name")
+                .font(p.k.ty.ui_medium)
+                .color(p.text())
+                .grow(1.0)
+                .truncate(),
+        ),
         None => field.child(
             text(tr("Search available models"))
                 .key("placeholder")
@@ -324,13 +373,16 @@ pub(super) fn rows(ui: &Ui, p: Paint, target: Target, layer: &mut Vec<El>) -> Ve
                 .grow(1.0),
         ),
     };
-    field = field.child(
-        rune::icon(p.k.glyph.chevron_down, 16.0)
-            .key("chevron")
-            .color(c.icon_muted),
-    );
+    field = field
+        .child(
+            rune::icon(p.k.glyph.chevron_down, 16.0)
+                .key("chevron")
+                .color(c.icon_muted),
+        )
+        .label(field_label);
     let picker = model_picker(ui, p, target, field, layer);
-    let refresh = ui.models.available().then(|| {
+    // The meeting picker reads the catalog again each time it opens instead.
+    let refresh = (!meeting && ui.models.available()).then(|| {
         button(
             p,
             "refresh-models",
@@ -345,6 +397,16 @@ pub(super) fn rows(ui: &Ui, p: Paint, target: Target, layer: &mut Vec<El>) -> Ve
         .center_y()
         .child(picker)
         .children(refresh);
+    if meeting {
+        let about = super::platform_settings::summary_model_problem(model.unwrap_or_default());
+        return vec![setting_row(
+            p,
+            "meeting-summary-model",
+            tr("Model"),
+            about,
+            control,
+        )];
+    }
     let description = status(&ui.models);
     let mut rows = vec![setting_row(
         p,
@@ -381,7 +443,9 @@ pub(super) fn rows(ui: &Ui, p: Paint, target: Target, layer: &mut Vec<El>) -> Ve
                 let variant = (choice != tr("Default")).then(|| choice.to_owned());
                 choose_variant(ui, target, variant);
             })
-            .build(p.k, layer);
+            .build(p.k, layer)
+            .label(tr("Thinking"))
+            .a11y_value(current.clone());
         rows.push(setting_row(
             p,
             "thinking",
@@ -393,17 +457,30 @@ pub(super) fn rows(ui: &Ui, p: Paint, target: Target, layer: &mut Vec<El>) -> Ve
     rows
 }
 
-/// The model field's popover: a search over every model, with the OpenCode
-/// default first. Options are keyed by their place in the catalog, since
-/// model keys contain slashes.
+/// The popover's unset entry: Hex's automatic ranked pick while the catalog
+/// lists a ranked model, else OpenCode's own default model.
+fn default_entry_label(catalog: &ModelCatalog) -> &'static str {
+    if catalog.automatic_default() {
+        tr("Automatic")
+    } else {
+        tr("Use OpenCode default")
+    }
+}
+
+/// The model field's popover: a search over every model, with the automatic
+/// or OpenCode default first. Options are keyed by their place in the catalog,
+/// since model keys contain slashes.
 fn model_picker(ui: &Ui, p: Paint, target: Target, field: El, layer: &mut Vec<El>) -> El {
     let catalog = ui.models.catalog();
     let mut keys = Vec::new();
     let mut options = Vec::new();
     if let Some(catalog) = catalog {
-        if let Some(name) = &catalog.default_name {
+        if target == Target::MeetingSummary {
             keys.push(None);
-            let mut option = ComboboxOption::new("0", tr("Use OpenCode default"));
+            options.push(ComboboxOption::new("0", tr(SUMMARY_AUTOMATIC)));
+        } else if let Some(name) = &catalog.default_name {
+            keys.push(None);
+            let mut option = ComboboxOption::new("0", default_entry_label(catalog));
             option.detail = name.clone();
             options.push(option);
         }
@@ -466,7 +543,7 @@ pub(super) fn unavailable(ui: &Ui, p: Paint, feature: OpenCodeFeature) -> Option
             "open-opencode-setup",
             tr("Open OpenCode setup"),
             ButtonKind::Secondary,
-            |_: &mut Ui, _| open_opencode_beta_docs(),
+            |_: &mut Ui, _| open_opencode_docs(),
         ));
     }
     let description = copy

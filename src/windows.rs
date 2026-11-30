@@ -1,29 +1,51 @@
-use std::io::{BufRead, BufReader, Write};
+pub(crate) mod app;
+pub(crate) mod audio_control;
+pub(crate) mod context;
+pub(crate) mod dictation;
+pub(crate) mod gpu_fallback;
+pub(crate) mod input;
+pub(crate) mod login_item;
+pub(crate) mod paste;
+pub(crate) mod rune;
+pub(crate) mod vulkan;
+
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use color_eyre::Result;
 use color_eyre::eyre::{WrapErr, bail};
 use windows_sys::Win32::System::Console::{
-    FreeConsole, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
-    STD_OUTPUT_HANDLE, SetStdHandle,
+    ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole, GetConsoleMode, GetStdHandle,
+    STD_ERROR_HANDLE, STD_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
 };
 
 use crate::audio::{AudioInput, AudioInputEvent};
-use crate::events::{DictationPhase, EventLog, TranscriptPhase, VoiceEvent, VoiceState, now_ms};
-use crate::local_transcriber::LocalTranscriber;
-use crate::transcription_models::{
-    TranscriptionModelId, TranscriptionSelection, is_installed, is_verified, model_path, validate,
+use crate::desktop::events::{
+    DictationPhase, EventLog, TranscriptPhase, VoiceEvent, VoiceState, now_ms,
 };
+use crate::transcription::local_transcriber::LocalTranscriber;
+use crate::transcription::models::{TranscriptionModelId, TranscriptionSelection, validate};
 
 const DEFAULT_MODEL: &str = "parakeet_unified_en";
 const DEFAULT_LANGUAGE: &str = "en";
 
 #[derive(Parser)]
-#[command(version = crate::VERSION, about = "Local Hex dictation for Windows")]
+#[command(
+    name = "hex",
+    version = crate::VERSION,
+    long_version = option_env!("HEX_LOCAL_LONG_VERSION"),
+    about = "Local Hex dictation for Windows",
+    long_about = "Local Hex dictation for Windows.\n\n\
+        Control commands (status, dictation, settings, model, window, …) drive the one running \
+        Hex over its owner-only pipe and never launch it, except `start` and `restart`. Every \
+        one takes --json for a versioned reply (docs/cli.md). Exit codes: 0 done or nothing to \
+        change, 1 refused or failed, 2 usage, 3 Hex isn't running.",
+    after_help = "Run `hex <command> --help` for details, or `hex settings list` for every setting."
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
@@ -31,6 +53,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Control(crate::control::cli::ControlCli),
     /// Open the native Windows application.
     App {
         /// Start the resident listener without showing the Settings window.
@@ -49,7 +73,7 @@ enum Command {
         selection: SelectionArgs,
     },
     /// Record one microphone capture and transcribe it locally.
-    Capture {
+    Record {
         /// Select an input device by a case-insensitive name fragment.
         #[arg(long)]
         device: Option<String>,
@@ -59,56 +83,15 @@ enum Command {
         #[command(flatten)]
         selection: SelectionArgs,
     },
+    /// Run the headless local API service.
+    #[command(hide = true)]
+    Service {
+        /// Run as a direct child whose stdin is owned by the host application.
+        #[arg(long)]
+        embedded: bool,
+    },
     /// List microphone devices visible through WASAPI.
     Devices,
-    /// Print recent local observations.
-    Status {
-        /// Maximum number of observations to print.
-        #[arg(long, default_value_t = 40)]
-        lines: usize,
-    },
-    /// Install, inspect, and validate a local dictation model.
-    Model {
-        #[command(subcommand)]
-        command: ModelCommand,
-    },
-    /// Read and change settings (macOS only for now; use the Hex window).
-    Settings {
-        #[command(subcommand)]
-        command: crate::control::cli::SettingsCommand,
-    },
-    /// Turn unfinished, unsupported features on or off for your Hex.
-    Experiments {
-        #[command(subcommand)]
-        command: crate::experiments::ExperimentsCommand,
-    },
-}
-
-#[derive(Subcommand)]
-enum ModelCommand {
-    /// Show whether a model is installed and checksum-verified.
-    Status {
-        #[command(flatten)]
-        selection: SelectionArgs,
-    },
-    /// Download and checksum-verify a model.
-    Install {
-        #[command(flatten)]
-        selection: SelectionArgs,
-    },
-    /// List transcribe.cpp compute devices available to Hex.
-    Devices,
-    /// Load and prewarm an installed model.
-    Check {
-        #[command(flatten)]
-        selection: SelectionArgs,
-    },
-    /// Transcribe a WAV file with an installed model.
-    Transcribe {
-        wav: PathBuf,
-        #[command(flatten)]
-        selection: SelectionArgs,
-    },
     /// Compare live-stream and full-clip transcription of a WAV file.
     #[command(hide = true)]
     StreamBench {
@@ -139,11 +122,30 @@ impl SelectionArgs {
                 .parse::<TranscriptionModelId>()
                 .wrap_err_with(|| format!("invalid model id: {}", self.model))?,
             language: self.language.clone(),
-            recognition_hints: String::new(),
         };
         validate(&selection)?;
         Ok(selection)
     }
+}
+
+/// Loads DLLs only from System32 and Hex's own folder, never the current
+/// folder or PATH. Another app's incompatible `dxcompiler.dll` on PATH
+/// crashed Hex at its first shader compile (#587), and a DLL planted on PATH
+/// must not load into Hex. Hex's own imports loaded before this, except the
+/// delay-loaded vulkan-1.dll (`vulkan`); Windows, the GPU drivers, and COM
+/// load theirs by full path.
+pub(crate) fn restrict_dll_search() -> std::io::Result<()> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+    };
+    // SAFETY: changes this process's DLL search order; no pointers.
+    if unsafe {
+        SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR)
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub fn run(shutdown: &'static AtomicBool) -> Result<()> {
@@ -153,50 +155,56 @@ pub fn run(shutdown: &'static AtomicBool) -> Result<()> {
         hidden: false,
         rune_args: Vec::new(),
     });
-    if let Command::Settings { command } = command {
-        crate::control::cli::finish(crate::control::cli::settings(command));
+    // Control and read commands talk to the running Hex or read files: no
+    // log, lock, or Hex of their own.
+    if let Command::Control(command) = command {
+        crate::control::cli::finish(crate::control::cli::run(command, Cli::command));
     }
-    // Like a read command: no log, lock, or running Hex.
-    if let Command::Experiments { command } = &command {
-        return crate::experiments::run(command);
+    // A headless render (`--snap`) draws fixtures without starting the
+    // runtime or touching the data folder, and prints to the terminal that
+    // ran it.
+    if let Command::App { rune_args, .. } = &command
+        && !rune_args.is_empty()
+    {
+        crate::rune_ui::render_app(rune_args.clone()).run();
+        return Ok(());
     }
     let log_dir = crate::app_paths::init_process_logging(shutdown)?;
+    // 2.3.1's updater installed this build into its own folder.
+    if matches!(command, Command::App { .. }) && crate::updater::legacy::take_over() {
+        return Ok(());
+    }
 
     let event_path = log_dir.join("live.ndjson");
     match command {
-        Command::App { hidden, rune_args } => {
-            // A headless render (`--snap`) draws fixtures without starting
-            // the runtime and prints to the terminal that ran it.
-            if !rune_args.is_empty() {
-                crate::rune_ui::render_app(rune_args).run();
-                return Ok(());
-            }
+        Command::App { hidden, .. } => {
             detach_from_console();
-            crate::windows_rune::open(event_path, shutdown, hidden)
+            crate::windows::rune::open(event_path, shutdown, hidden)
         }
         Command::Listen { device, selection } => {
             shutdown.store(false, Ordering::Relaxed);
-            let _instance = crate::instance::acquire("windows-listener")?;
-            crate::experiments::log_launch();
+            let _instance = crate::desktop::instance::acquire("windows-listener")?;
+            crate::labs::log_launch();
             let settings = crate::app_settings::AppSettings::load()?;
             let history = crate::history::History::open_default(settings.history_retention)?;
-            let config = crate::windows_dictation::WindowsDictationConfig {
+            let config = crate::windows::dictation::WindowsDictationConfig {
                 device,
                 history: Some(history),
                 fallback_to_default_device: false,
-                ..crate::windows_dictation::WindowsDictationConfig::from_settings(&settings)
+                ..crate::windows::dictation::WindowsDictationConfig::from_settings(&settings)
             };
-            let _personal_commands =
-                crate::app_settings::transformations_used(&settings.dictation_processing)
-                    .then(|| {
-                        crate::personal_commands::PersonalCommands::start(
-                            crate::commands::CommandConfig::new(),
-                            config.transformations.clone(),
-                        )
-                    })
-                    .flatten();
-            // Settings a foreground listener loaded stay as they are.
-            crate::windows_dictation::run(
+            let _personal_commands = crate::personal_commands::host_needed(
+                crate::personal_commands::custom_transformations_selected(
+                    &settings.dictation_processing,
+                ),
+            )
+            .then(|| {
+                crate::personal_commands::PersonalCommands::start(config.transformations.clone())
+            })
+            .flatten();
+            // Settings a foreground listener loaded stay as they are, and
+            // only its shortcut drives it.
+            crate::windows::dictation::run(
                 &event_path,
                 &selection.resolve()?,
                 config,
@@ -204,7 +212,7 @@ pub fn run(shutdown: &'static AtomicBool) -> Result<()> {
                 shutdown,
             )
         }
-        Command::Capture {
+        Command::Record {
             device,
             copy,
             selection,
@@ -215,23 +223,86 @@ pub fn run(shutdown: &'static AtomicBool) -> Result<()> {
             &selection.resolve()?,
             shutdown,
         ),
+        Command::Service { embedded } => {
+            shutdown.store(false, Ordering::Relaxed);
+            if !embedded {
+                crate::app_settings::AppSettings::load()?;
+            }
+            crate::local_api::run_service(&log_dir, event_path, embedded, shutdown)
+        }
         Command::Devices => {
             for device in crate::audio::input_device_names()? {
                 println!("{device}");
             }
             Ok(())
         }
-        Command::Status { lines } => print_status(&event_path, lines),
-        Command::Model { command } => run_model_command(command, shutdown),
-        Command::Settings { .. } => unreachable!("handled before logging"),
-        Command::Experiments { .. } => unreachable!("handled before logging"),
+        Command::StreamBench {
+            wav,
+            speed,
+            selection,
+        } => stream_bench(&wav, speed, &selection.resolve()?),
+        Command::Control(_) => unreachable!("handled before logging"),
+    }
+}
+
+/// hex.exe is a GUI program, so Windows gives it no console of its own and
+/// an Explorer, Start menu, or login launch shows no terminal window. Run
+/// from a terminal, usually through `hex.com` (crates/console), which waits
+/// for it, it joins its parent's console, so Ctrl+C reaches it, and points
+/// any standard handle it wasn't given there, so commands, `--help`, and
+/// startup errors print. Handles it was given (hex.com's, a pipe, a file,
+/// NUL) stay.
+pub(crate) fn attach_parent_console() {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_UNKNOWN, GetFileType,
+        OPEN_EXISTING,
+    };
+    let missing = |id: STD_HANDLE| {
+        // SAFETY: reads this process's standard handle and its type.
+        let handle = unsafe { GetStdHandle(id) };
+        handle.is_null()
+            || handle == INVALID_HANDLE_VALUE
+            || unsafe { GetFileType(handle) } == FILE_TYPE_UNKNOWN
+    };
+    let missing: Vec<_> = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+        .into_iter()
+        .filter(|&id| missing(id))
+        .collect();
+    // SAFETY: no pointers; fails when the parent has no console.
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
+        return;
+    }
+    for id in missing {
+        let device = if id == STD_INPUT_HANDLE {
+            "CONIN$"
+        } else {
+            "CONOUT$"
+        };
+        let name: Vec<u16> = device.encode_utf16().chain([0]).collect();
+        // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
+        let handle = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            // SAFETY: hands the console handle to this process's standard slot.
+            unsafe { SetStdHandle(id, handle) };
+        }
     }
 }
 
 fn detach_from_console() {
-    // The binary also exposes terminal-oriented subcommands, so it cannot use a
-    // crate-wide Windows GUI subsystem. Detach only for the native app: an
-    // Explorer-launched console disappears, while a parent terminal remains.
+    // The native app leaves the terminal it joined (`attach_parent_console`)
+    // once startup errors have had their chance to print there: it outlives
+    // that terminal, whose shell has already moved on.
     // FreeConsole leaves the standard handles holding closed console handle
     // values that Windows soon reuses for unrelated objects, so a later print
     // panics (a read-only file) or writes into whatever file took the value.
@@ -239,73 +310,31 @@ fn detach_from_console() {
     unsafe {
         let console_handles: Vec<_> = [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
             .into_iter()
-            .filter(|&id| {
+            .map(|id| (id, GetStdHandle(id)))
+            .filter(|&(_, handle)| {
                 let mut mode = 0;
-                GetConsoleMode(GetStdHandle(id), &mut mode) != 0
+                GetConsoleMode(handle, &mut mode) != 0
             })
             .collect();
         FreeConsole();
-        for id in console_handles {
+        for &(id, _) in &console_handles {
             SetStdHandle(id, std::ptr::null_mut());
         }
-    }
-}
-
-fn run_model_command(command: ModelCommand, shutdown: &AtomicBool) -> Result<()> {
-    match command {
-        ModelCommand::Status { selection } => {
-            let selection = selection.resolve()?;
-            let model = validate(&selection)?;
-            let installed = is_installed(model, &selection.language);
-            println!(
-                "{}\t{}\t{}\t{}",
-                if installed { "installed" } else { "missing" },
-                if installed && is_verified(model) {
-                    "verified"
-                } else {
-                    "unverified"
-                },
-                model.name,
-                model_path(model)?.display()
-            );
-            Ok(())
-        }
-        ModelCommand::Install { selection } => {
-            crate::local_transcriber::install(&selection.resolve()?, shutdown)
-        }
-        ModelCommand::Devices => {
-            for device in crate::local_transcriber::devices()? {
-                println!("{device}");
+        // Open, they'd keep the terminal's console alive as long as Hex runs.
+        let mut closed = Vec::new();
+        for (_, handle) in console_handles {
+            if !closed.contains(&handle) {
+                windows_sys::Win32::Foundation::CloseHandle(handle);
+                closed.push(handle);
             }
-            Ok(())
         }
-        ModelCommand::Check { selection } => {
-            let transcriber = LocalTranscriber::load(&selection.resolve()?)?;
-            println!("ready\t{}", transcriber.device_label());
-            Ok(())
-        }
-        ModelCommand::Transcribe { wav, selection } => {
-            println!(
-                "{}",
-                crate::local_transcriber::transcribe_wav_with_selection(
-                    &wav,
-                    &selection.resolve()?
-                )?
-            );
-            Ok(())
-        }
-        ModelCommand::StreamBench {
-            wav,
-            speed,
-            selection,
-        } => stream_bench(&wav, speed, &selection.resolve()?),
     }
 }
 
 /// Feeds the clip to a live stream as capture would, holding back the last
 /// 200 ms as the release tail, then measures each path's release latency.
 fn stream_bench(wav: &Path, speed: f64, selection: &TranscriptionSelection) -> Result<()> {
-    let samples = crate::local_transcriber::read_wav_for_parakeet(wav)?;
+    let samples = crate::transcription::local_transcriber::read_wav_for_parakeet(wav)?;
     let audio_ms = samples.len() / 16;
     let mut transcriber = LocalTranscriber::load(selection)?;
     // A warm app has already run inputs of this size; exclude first-run setup.
@@ -314,9 +343,9 @@ fn stream_bench(wav: &Path, speed: f64, selection: &TranscriptionSelection) -> R
     let offline = transcriber.transcribe(&samples)?;
     let offline_ms = started.elapsed().as_millis();
 
-    let engine = crate::transcription_engine::TranscriptionEngine::start(transcriber)?;
+    let engine = crate::transcription::engine::TranscriptionEngine::start(transcriber)?;
     let mut stream = engine
-        .begin()
+        .begin_ignoring_head(0)
         .ok_or_else(|| color_eyre::eyre::eyre!("this model cannot stream on this device"))?;
     let held = samples.len().saturating_sub(3_200);
     let feeding = Instant::now();
@@ -328,7 +357,7 @@ fn stream_bench(wav: &Path, speed: f64, selection: &TranscriptionSelection) -> R
     // The release tail arrives 200 ms after the key goes up.
     std::thread::sleep(Duration::from_secs_f64(0.2 / speed.max(0.01)));
     let streamed = engine
-        .finish(Some(stream), samples)?
+        .finish(Some(stream), None, samples)?
         .wait()
         .map_err(|error| color_eyre::eyre::eyre!(error))?;
 
@@ -387,7 +416,7 @@ fn capture(
     shutdown: &AtomicBool,
 ) -> Result<()> {
     shutdown.store(false, Ordering::Relaxed);
-    let _instance = crate::instance::acquire("windows-capture")?;
+    let _instance = crate::desktop::instance::acquire("windows-capture")?;
     let mut transcriber = LocalTranscriber::load(selection)?;
     let input = match device {
         Some(name) => AudioInput::open_matching(name)?,
@@ -431,6 +460,11 @@ fn capture(
                 fail_capture(&events, &device_name, &error)?;
                 bail!(error);
             }
+            AudioInputEvent::StreamReconfigured => {
+                let error = "microphone reconfigured".to_owned();
+                fail_capture(&events, &device_name, &error)?;
+                bail!(error);
+            }
         }
     }
     drop(input);
@@ -446,16 +480,18 @@ fn capture(
     if audio_ms < crate::dictation::MINIMUM_HOLD_DURATION.as_millis() as u64 {
         events.dictation(DictationPhase::Discarded, "")?;
         emit_state(&events, VoiceState::Stopping, &device_name)?;
-        println!("Capture shorter than 300 ms; discarded.");
+        println!(
+            "Capture shorter than {} ms; discarded.",
+            crate::dictation::MINIMUM_HOLD_DURATION.as_millis()
+        );
         return Ok(());
     }
 
     emit_state(&events, VoiceState::Transcribing, &device_name)?;
     events.dictation(DictationPhase::Transcribing, "")?;
     let started = Instant::now();
-    let mut samples = crate::dictation::resample_for_parakeet(&samples, sample_rate);
-    crate::dictation::pad_for_parakeet(&mut samples);
-    let text = match transcriber.transcribe(&samples) {
+    let samples = crate::dictation::resample_for_parakeet(&samples, sample_rate);
+    let text = match transcriber.transcribe_clip(samples) {
         Ok(text) => text.trim().to_string(),
         Err(error) => {
             fail_capture(&events, &device_name, &format!("{error:#}"))?;
@@ -524,28 +560,29 @@ fn fail_capture(events: &EventLog, device: &str, error: &str) -> Result<()> {
     emit_state(events, VoiceState::Stopping, device)
 }
 
-fn print_status(path: &Path, limit: usize) -> Result<()> {
-    // Read from the sources now; the running Hex read them at its launch.
-    let experiments = crate::experiments::active_names();
-    if !experiments.is_empty() {
-        println!("experiments\t{}", experiments.join(","));
-    }
-    if !path.exists() {
-        println!("No observations yet at {}", path.display());
-        return Ok(());
-    }
-    let lines = BufReader::new(std::fs::File::open(path)?)
-        .lines()
-        .collect::<std::io::Result<Vec<_>>>()?;
-    for line in lines.iter().skip(lines.len().saturating_sub(limit)) {
-        println!("{line}");
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_cli_prints_completion_scripts() {
+        use clap::CommandFactory;
+        use clap_complete::Shell;
+
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "hex", &mut script);
+            let script = String::from_utf8(script).expect("a completion script is UTF-8");
+            assert!(
+                script.contains("dictation"),
+                "{shell:?} script has no dictation"
+            );
+            assert!(
+                script.contains("stream-bench"),
+                "{shell:?} script has no Windows-only stream-bench command"
+            );
+        }
+    }
 
     #[test]
     fn polish_selection_uses_the_multilingual_parakeet_model() {

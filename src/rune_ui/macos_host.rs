@@ -1,7 +1,7 @@
 //! The macOS window's host: the runtime thread `macos_rune` starts in this
 //! process, which owns model preparation and publishes the listener, model,
 //! update, and settings state, plus the OS-only work the panes ask for
-//! (permissions, the login item, Hex Microphone, meetings, commands).
+//! (permissions, the login item, Hex Microphone, meetings).
 //!
 //! Shortcut capture stays in the window: an AppKit local event
 //! monitor records the chord, because a modifier-only binding such as Option
@@ -11,8 +11,9 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
@@ -22,25 +23,29 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventType};
 
-use super::meetings::{Meeting, Status, Transcript, Turn};
+use super::hotkey_keys::hotkey_key;
+use super::meetings::Meeting;
+use super::meetings_host::MeetingFeed;
 use super::platform::{
-    CalendarRequest, CalendarView, CatalogCommand, CommandModel, DemoRequest, HudDemo, HudLab,
-    MeetingRequest, NativeHost, NotesAvailability, PlatformRequest, PlatformState, UpcomingMeeting,
-    Workspace,
+    CalendarRequest, CalendarView, HudDemo, HudLab, MeetingRequest, NativeHost, NotesAvailability,
+    PlatformRequest, PlatformState, UpcomingMeeting, poll_voice_filter, voice_filter_request,
 };
+use super::practice::PracticeFeed;
 use super::settings::Chord;
 use super::{HostState, ServiceView};
 use crate::app_settings::{
     CalendarSettings, HotkeyBinding, HotkeyKey, HotkeyModifiers, modifiers_from_flags,
 };
 use crate::calendar::{AccessAnswer, CalendarAccess, CalendarSnapshot};
-use crate::commands::{CommandInfo, CommandScope};
-use crate::desktop_host::DesktopAction;
-use crate::desktop_i18n::tr;
-use crate::login_item::{LoginItemFailure, LoginItemRequest, LoginItemWorker};
+use crate::desktop::host::DesktopAction;
+use crate::desktop::i18n::tr;
+use crate::desktop::login_item::{LoginItemFailure, LoginItemRequest, LoginItemWorker};
+use crate::desktop::onboarding::{
+    Input, PermissionAction, PermissionKind, PermissionState, ReturnFromSettings,
+    StalePermissionTracker,
+};
 use crate::macos_rune::RuntimeHandle;
 pub(super) use crate::macos_rune::{Request, ShortcutTarget};
-use crate::onboarding::{Input, Observation, PermissionAction, PermissionKind, PermissionState};
 
 /// The window saves a recorded shortcut; the listener follows `settings.json`.
 pub(super) const HOST_SAVES_SHORTCUTS: bool = false;
@@ -109,9 +114,16 @@ impl Backend {
 
     /// Saves `settings.json`, then asks the runtime to reload it. The
     /// listener follows the saved file itself.
-    pub(super) fn save(&mut self, settings: &crate::app_settings::AppSettings) -> Result<()> {
-        settings.save()?;
-        self.send(Request::ReloadSettings)
+    pub(super) fn save(
+        &mut self,
+        base: &crate::app_settings::AppSettings,
+        settings: &crate::app_settings::AppSettings,
+    ) -> Result<crate::app_settings::AppSettings> {
+        let saved = base.update(settings)?;
+        if let Err(error) = self.send(Request::ReloadSettings) {
+            tracing::warn!(%error, "settings saved but runtime reload could not be queued");
+        }
+        Ok(saved)
     }
 
     pub(super) fn quit(&mut self) {
@@ -139,6 +151,8 @@ impl Backend {
                 operation_error: None,
                 transcription: published.transcription.clone(),
                 update_status: published.update_status.clone(),
+                update_notes: published.update_notes.clone(),
+                update_blocked: None,
                 editing: false,
             },
             settings: published.settings.clone(),
@@ -146,7 +160,18 @@ impl Backend {
     }
 
     pub(super) fn take_chord(&mut self) -> Option<Chord> {
-        let chord = self.chords.as_ref()?.results.try_recv().ok();
+        // Presses the listener's session tap took for the recorder: macOS
+        // never gave them to the window, so the monitor below cannot see them.
+        let captured = crate::suppression::dictation_key::take_captured();
+        let watch = self.chords.as_mut()?;
+        for key in captured {
+            if let Some(chord) = recorded_microphone_key(&mut watch.capture.borrow_mut(), key) {
+                // The same channel the monitor's chords arrive on, so they
+                // read in the order they were recorded.
+                let _ = watch.sender.send(chord);
+            }
+        }
+        let chord = watch.results.try_recv().ok();
         if matches!(chord, Some(Chord::Cancelled)) {
             self.chords = None;
         }
@@ -157,37 +182,64 @@ impl Backend {
 /// Records chords from the window's keyboard events while Settings listens,
 /// with the listener's event tap suspended. Removing the monitor ends it.
 struct ChordWatch {
+    /// The monitor's chords, and the listener's microphone-key presses once
+    /// they are read.
     results: Receiver<Chord>,
+    sender: Sender<Chord>,
+    /// The same recorder the monitor feeds, for presses the listener's session
+    /// tap took instead (Labs › Microphone key alone).
+    capture: Rc<RefCell<ChordCapture>>,
+    /// This watch's registration with the session tap's recorder feed.
+    watching: u64,
     monitor: Retained<AnyObject>,
 }
 
 impl ChordWatch {
     fn start(wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
         crate::app_settings::set_hotkey_capture_active(true);
+        // A press the listener took for an earlier watch is not this one's.
+        crate::suppression::dictation_key::clear_captured();
+        let watching = crate::suppression::dictation_key::watch(wake.clone());
         let (sender, results) = mpsc::channel();
-        let capture = RefCell::new(ChordCapture::default());
+        let chord_sender = sender.clone();
+        // Labs › Left and right keys is read once, as recording starts.
+        let capture = Rc::new(RefCell::new(ChordCapture::with_sides(
+            crate::labs::sided_modifier_chords(),
+        )));
+        let events = capture.clone();
         let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
             // SAFETY: AppKit passes a live event for the handler's duration.
             let event_ref = unsafe { event.as_ref() };
-            let flags = event_ref.modifierFlags().bits() as u64;
+            // NSEvent's flags carry the same device-dependent side bits, and
+            // macOS's filter can rewrite a remapped Caps Lock there too.
+            let flags = crate::app_settings::normalized_modifier_flags(
+                event_ref.modifierFlags().bits() as u64,
+                crate::suppression::physical_keys::snapshot(),
+            );
             let chord = match event_ref.r#type() {
                 NSEventType::KeyDown => {
                     let characters = event_ref
                         .charactersIgnoringModifiers()
                         .map(|characters| characters.to_string());
-                    capture.borrow_mut().key_down(
+                    events.borrow_mut().key_down(
                         event_ref.keyCode(),
                         event_ref.isARepeat(),
                         characters.as_deref(),
                         flags,
                     )
                 }
-                NSEventType::FlagsChanged => capture.borrow_mut().flags_changed(flags),
+                NSEventType::FlagsChanged => events.borrow_mut().flags_changed(flags),
+                // Mouse buttons record only with Labs › Mouse shortcuts on;
+                // otherwise the click reaches the window as usual.
                 NSEventType::LeftMouseDown
                 | NSEventType::RightMouseDown
-                | NSEventType::OtherMouseDown => capture
-                    .borrow_mut()
-                    .mouse_down(event_ref.buttonNumber(), flags),
+                | NSEventType::OtherMouseDown
+                    if crate::labs::mouse_shortcuts() =>
+                {
+                    events
+                        .borrow_mut()
+                        .mouse_down(event_ref.buttonNumber(), flags)
+                }
                 // Key releases still reach the window so its key state
                 // stays balanced.
                 _ => return event.as_ptr(),
@@ -212,8 +264,15 @@ impl ChordWatch {
             )
         };
         match monitor {
-            Some(monitor) => Ok(Self { results, monitor }),
+            Some(monitor) => Ok(Self {
+                results,
+                sender: chord_sender,
+                capture,
+                watching,
+                monitor,
+            }),
             None => {
+                crate::suppression::dictation_key::stop_watching(watching);
                 crate::app_settings::set_hotkey_capture_active(false);
                 Err(eyre!("could not watch the keyboard to record a shortcut"))
             }
@@ -225,21 +284,58 @@ impl Drop for ChordWatch {
     fn drop(&mut self) {
         // SAFETY: the monitor came from addLocalMonitor on this thread.
         unsafe { NSEvent::removeMonitor(&self.monitor) };
+        crate::suppression::dictation_key::stop_watching(self.watching);
+        crate::suppression::dictation_key::clear_captured();
         crate::app_settings::set_hotkey_capture_active(false);
     }
 }
 
-/// Turns key and modifier events into a binding: a key with its held
-/// modifiers, or the most modifiers held at once when they are all released
-/// without a key.
-#[derive(Default)]
+/// The chord a press the listener's session tap took records, through the same
+/// capture the window's own key events use (Labs › Microphone key alone: macOS
+/// never dispatches that key to the window).
+fn recorded_microphone_key(
+    capture: &mut ChordCapture,
+    key: crate::suppression::dictation_key::CapturedMicrophoneKey,
+) -> Option<Chord> {
+    capture.key_down(key.code, key.repeat, None, key.flags)
+}
+
+/// Turns key and modifier events into a chord: a key with its held
+/// modifiers, or the most modifier keys held at once when they are all
+/// released without a key, with the sides `recorded_sides` keeps (or,
+/// with Labs › Left and right keys on, the side each was pressed on).
 struct ChordCapture {
     peak: HotkeyModifiers,
     /// A key went down with these modifiers; their release records nothing.
     keyed: bool,
+    /// A modifier-only chord keeps every modifier's side, such as
+    /// Right ⌘ + Right ⌥, instead of widening each to either side.
+    sided: bool,
+    /// Names a key from the active layout when AppKit's characters are empty,
+    /// as they are for a dead key (`^`, `´`, `` ` ``).
+    layout_label: fn(u16) -> Option<String>,
+}
+
+impl Default for ChordCapture {
+    fn default() -> Self {
+        Self {
+            peak: HotkeyModifiers::default(),
+            keyed: false,
+            sided: false,
+            layout_label: |_| None,
+        }
+    }
 }
 
 impl ChordCapture {
+    fn with_sides(sided: bool) -> Self {
+        Self {
+            sided,
+            layout_label: crate::keyboard::key_label,
+            ..Self::default()
+        }
+    }
+
     fn mouse_down(&mut self, button: isize, flags: u64) -> Option<Chord> {
         let key = u16::try_from(button).ok().and_then(HotkeyKey::mouse)?;
         let mut modifiers = modifiers_from_flags(flags).without_side_constraints();
@@ -271,11 +367,24 @@ impl ChordCapture {
         // Only modifiers held with the key are spent by it.
         self.keyed = !modifiers.is_empty();
         self.peak = HotkeyModifiers::default();
-        let key = match hotkey_key(code, characters) {
+        let key = match hotkey_key(code, characters, || (self.layout_label)(code)) {
             Ok(key) => key,
             Err(message) => return Some(Chord::Captured(Err(message))),
         };
-        if modifiers.is_empty() && !is_function_key(&key.label) {
+        // Function and navigation keys type nothing, so one may be a shortcut
+        // alone. The section key does type something, but the recorder takes it
+        // alone too: `settings::validate` refuses it while Labs › Section key
+        // alone is off, as Linux's recorder does. The microphone key has no
+        // character either, and the recorder likewise takes it alone: `validate`
+        // refuses it while Labs › Microphone key alone is off. Plain ⌫ turns an
+        // optional shortcut off, and `settings::validate` refuses it as a
+        // binding.
+        let stands_alone = HotkeyKey::is_function_name(&key.label)
+            || is_navigation_key(code)
+            || key.is_section()
+            || key.is_microphone()
+            || key.is_erase();
+        if modifiers.is_empty() && !stands_alone {
             return Some(Chord::Captured(Err(tr("Add a modifier"))));
         }
         Some(Chord::Captured(Ok(HotkeyBinding {
@@ -286,7 +395,12 @@ impl ChordCapture {
 
     /// While modifiers are down, reports the ones their release would record.
     fn flags_changed(&mut self, flags: u64) -> Option<Chord> {
-        let current = normalize_captured_modifiers(modifiers_from_flags(flags));
+        let held = modifiers_from_flags(flags);
+        let current = if self.sided {
+            held
+        } else {
+            held.recorded_sides()
+        };
         if !current.is_empty() {
             if self.keyed {
                 return None;
@@ -308,160 +422,36 @@ impl ChordCapture {
     }
 }
 
-/// One side for every modifier when they all share it; otherwise either
-/// side, since the listener can't require mixed sides.
-fn normalize_captured_modifiers(modifiers: HotkeyModifiers) -> HotkeyModifiers {
-    let mut sides = [
-        modifiers.control,
-        modifiers.option,
-        modifiers.shift,
-        modifiers.command,
-    ]
-    .into_iter()
-    .flatten();
-    let Some(first) = sides.next() else {
-        return modifiers;
-    };
-    if sides.all(|side| side == first) {
-        modifiers
-    } else {
-        modifiers.without_side_constraints()
-    }
-}
-
-fn is_function_key(label: &str) -> bool {
-    label
-        .strip_prefix('F')
-        .and_then(|number| number.parse::<u8>().ok())
-        .is_some_and(|number| (1..=20).contains(&number))
-}
-
-/// The key a virtual key code records, and its label.
-fn hotkey_key(code: u16, characters: Option<&str>) -> Result<HotkeyKey, &'static str> {
-    let special = match code {
-        49 => Some("Space"),
-        48 => Some("Tab"),
-        36 => Some("Return"),
-        51 => Some(tr("Delete")),
-        126 => Some("Up"),
-        125 => Some("Down"),
-        123 => Some(tr("Left")),
-        124 => Some(tr("Right")),
-        116 => Some("Page Up"),
-        121 => Some("Page Down"),
-        115 => Some("Home"),
-        119 => Some("End"),
-        117 => Some("Forward Delete"),
-        114 => Some("Help"),
-        122 => Some("F1"),
-        120 => Some("F2"),
-        99 => Some("F3"),
-        118 => Some("F4"),
-        96 => Some("F5"),
-        97 => Some("F6"),
-        98 => Some("F7"),
-        100 => Some("F8"),
-        101 => Some("F9"),
-        109 => Some("F10"),
-        103 => Some("F11"),
-        111 => Some("F12"),
-        105 => Some("F13"),
-        107 => Some("F14"),
-        113 => Some("F15"),
-        106 => Some("F16"),
-        64 => Some("F17"),
-        79 => Some("F18"),
-        80 => Some("F19"),
-        90 => Some("F20"),
-        _ => None,
-    };
-    if let Some(label) = special {
-        return Ok(HotkeyKey {
-            code,
-            label: label.into(),
-        });
-    }
-    let mut chars = characters.unwrap_or_default().chars();
-    match (chars.next(), chars.next()) {
-        (Some(character), None) if !character.is_control() => Ok(HotkeyKey {
-            code,
-            label: character.to_uppercase().collect(),
-        }),
-        _ => Err(tr("Unsupported key")),
-    }
-}
-
-/// The key a typed name records, with the label recording it would show.
-pub(super) fn hotkey_key_named(name: &str) -> Result<HotkeyKey, &'static str> {
-    let normalized: String = name
-        .chars()
-        .filter(|character| !matches!(character, ' ' | '-' | '_'))
-        .flat_map(char::to_lowercase)
-        .collect();
-    if let Some(number) = normalized.strip_prefix("mouse") {
-        return number
-            .parse::<u16>()
-            .ok()
-            .and_then(|number| number.checked_sub(1))
-            .and_then(HotkeyKey::mouse)
-            .ok_or(tr("Unsupported key"));
-    }
-    let code = match normalized.as_str() {
-        "space" => Some(49),
-        "tab" => Some(48),
-        "return" | "enter" => Some(36),
-        "delete" | "backspace" => Some(51),
-        "up" => Some(126),
-        "down" => Some(125),
-        "left" => Some(123),
-        "right" => Some(124),
-        "pageup" => Some(116),
-        "pagedown" => Some(121),
-        "home" => Some(115),
-        "end" => Some(119),
-        "forwarddelete" => Some(117),
-        "help" => Some(114),
-        function => function
-            .strip_prefix('f')
-            .and_then(|number| number.parse::<u8>().ok())
-            .and_then(|number| {
-                const CODES: [u16; 20] = [
-                    122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64,
-                    79, 80, 90,
-                ];
-                CODES.get(usize::from(number).checked_sub(1)?).copied()
-            }),
-    };
-    if let Some(code) = code {
-        return hotkey_key(code, None);
-    }
-    let mut characters = name.chars();
-    match (characters.next(), characters.next()) {
-        (Some(character), None) => {
-            let character = character.to_lowercase().next().unwrap_or(character);
-            let code =
-                crate::keyboard::key_code_for(character).map_err(|_| tr("Unsupported key"))?;
-            hotkey_key(code, Some(&character.to_string()))
-        }
-        _ => Err(tr("Unsupported key")),
-    }
+/// Home, End, Page Up, Page Down, and Help (Insert on PC keyboards): keys
+/// that type nothing, so, like a function key, one may be a shortcut alone,
+/// as it could before (#1138).
+fn is_navigation_key(code: u16) -> bool {
+    matches!(code, 115 | 119 | 116 | 121 | 114)
 }
 
 /// macOS accepts every binding the capture can produce, except that Paste
-/// Last fires only on a key press (`suppression::paste_action`), and the
-/// capture shortcut, pressed once to start and again to finish, and the
+/// Last and the screenshot shortcut fire only on a key press
+/// (`suppression::paste_action`), and the capture shortcut, pressed once to start and again to finish, and the
 /// send-to list's need a key.
 pub(super) fn validate_hotkey(
     target: ShortcutTarget,
     binding: &HotkeyBinding,
 ) -> Result<(), &'static str> {
-    if target == ShortcutTarget::PasteLast && binding.key.is_none() {
+    if matches!(
+        target,
+        ShortcutTarget::PasteLast
+            | ShortcutTarget::ModelSwitch
+            | ShortcutTarget::Cancel
+            | ShortcutTarget::Screenshot
+            | ShortcutTarget::ScreenshotRecord
+    ) && binding.key.is_none()
+    {
         return Err(tr("Add a key"));
     }
     #[cfg(hex_capture)]
     if matches!(
         target,
-        ShortcutTarget::Capture | ShortcutTarget::CaptureList
+        ShortcutTarget::Capture | ShortcutTarget::CaptureReplay
     ) && binding.key.is_none()
     {
         return Err(tr("Add a key"));
@@ -496,43 +486,56 @@ pub(super) fn set_launch_at_login(_: bool) -> Result<bool, String> {
     Err("Launch at login goes through the macOS host".into())
 }
 
-pub(super) fn native_host() -> Box<dyn NativeHost> {
-    Box::new(MacHost::new())
+pub(super) fn native_host(wake: Arc<dyn Fn() + Send + Sync>) -> Box<dyn NativeHost> {
+    Box::new(MacHost::new(wake))
+}
+
+fn stale_slot(kind: PermissionKind) -> Option<usize> {
+    match kind {
+        PermissionKind::Accessibility => Some(0),
+        PermissionKind::SystemAudio => Some(1),
+        PermissionKind::ScreenRecording => Some(2),
+        PermissionKind::Microphone => None,
+    }
 }
 
 /// Performs the panes' OS-only requests and refreshes their state once a
 /// second (permission checks and the driver status are not free per frame).
 struct MacHost {
+    wake: Arc<dyn Fn() + Send + Sync>,
     login: Option<LoginItemWorker>,
     login_checking: bool,
-    commands: Vec<CatalogCommand>,
-    workspace_path: PathBuf,
-    workspace: Option<Receiver<Result<PathBuf, String>>>,
-    workspace_error: Option<String>,
     folder_error: Option<String>,
     refresh_at: Instant,
     notes: Option<NotesAvailability>,
     meetings: MeetingFeed,
     practice: Option<PracticeFeed>,
     /// The meetings folder panel, while it is open.
-    folder_choice: Option<crate::file_dialog::Pending>,
+    folder_choice: Option<crate::desktop::file_dialog::Pending>,
     calendar: CalendarFeed,
+    /// Tracks System Settings return timing for Accessibility, System Audio,
+    /// and Screen Recording.
+    stale: [StalePermissionTracker; 3],
+    /// Brings Hex back once an asked permission is granted in System Settings.
+    returning: ReturnFromSettings,
+    /// In-flight `"Still grey? Fix it"` resets, indexed by [`stale_slot`].
+    resetting: [bool; 3],
+    reset_tx: mpsc::Sender<PermissionKind>,
+    reset_rx: Receiver<PermissionKind>,
     #[cfg(hex_capture)]
     scrawl: ScrawlHost,
 }
 
 impl MacHost {
-    fn new() -> Self {
+    fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         let login = LoginItemWorker::new()
             .inspect_err(|error| tracing::warn!(%error, "login item worker is unavailable"))
             .ok();
+        let (reset_tx, reset_rx) = mpsc::channel();
         let mut host = Self {
+            wake,
             login,
             login_checking: false,
-            commands: build_commands(),
-            workspace_path: crate::app_paths::personal_commands_workspace().unwrap_or_default(),
-            workspace: None,
-            workspace_error: None,
             folder_error: None,
             refresh_at: Instant::now(),
             notes: None,
@@ -540,11 +543,60 @@ impl MacHost {
             practice: None,
             folder_choice: None,
             calendar: CalendarFeed::default(),
+            stale: Default::default(),
+            returning: ReturnFromSettings::default(),
+            resetting: [false; 3],
+            reset_tx,
+            reset_rx,
             #[cfg(hex_capture)]
             scrawl: ScrawlHost::default(),
         };
         let _ = host.request_login(LoginItemRequest::Status);
         host
+    }
+
+    fn note_permission_asked(&mut self, kind: PermissionKind) {
+        if let Some(slot) = stale_slot(kind) {
+            self.stale[slot].note_asked(Instant::now());
+        }
+    }
+
+    fn finish_permission_reset(&mut self, kind: PermissionKind) {
+        if let Some(slot) = stale_slot(kind) {
+            self.resetting[slot] = false;
+            self.stale[slot].note_asked(Instant::now());
+        }
+        match kind {
+            PermissionKind::Accessibility => {
+                if crate::desktop::onboarding::status_with_transcription_model(true).accessibility
+                    != PermissionState::Ready
+                {
+                    let _ = crate::desktop::permission_guide::prompt_accessibility_trust();
+                    // macOS 27.3 moved posting key events to System & App
+                    // Protection Override, which lists Hex only after it asks.
+                    crate::desktop::permission_guide::request_post_event_access();
+                    crate::desktop::permission_guide::show(PermissionKind::Accessibility);
+                }
+            }
+            PermissionKind::SystemAudio => {
+                crate::meeting::reset_system_audio_request();
+                if !crate::meeting::system_audio_ready()
+                    && !crate::meeting::request_system_audio_access()
+                {
+                    crate::desktop::permission_guide::show(PermissionKind::SystemAudio);
+                }
+            }
+            PermissionKind::ScreenRecording => {
+                #[cfg(hex_capture)]
+                crate::capture_host::invalidate_screen_access();
+                if !crate::meeting::screen_recording_permitted() {
+                    let _ = crate::meeting::request_screen_recording();
+                    crate::desktop::permission_guide::show(PermissionKind::ScreenRecording);
+                }
+            }
+            PermissionKind::Microphone => {}
+        }
+        self.refresh_at = Instant::now();
     }
 
     fn request_login(&mut self, request: LoginItemRequest) -> Result<(), String> {
@@ -571,6 +623,15 @@ impl MacHost {
             MeetingRequest::Stop => self
                 .runtime()?
                 .meeting(crate::meeting::MeetingRequest::Stop),
+            MeetingRequest::Import(path) => self
+                .runtime()?
+                .meeting(crate::meeting::MeetingRequest::Import(path)),
+            MeetingRequest::DeleteTranscript { id, entries } => self
+                .runtime()?
+                .meeting(crate::meeting::MeetingRequest::DeleteTranscript { id, entries }),
+            MeetingRequest::SetMicrophoneMuted(muted) => self
+                .runtime()?
+                .meeting(crate::meeting::MeetingRequest::SetMicrophoneMuted(muted)),
             MeetingRequest::Summarize(id) => self
                 .runtime()?
                 .meeting(crate::meeting::MeetingRequest::Summarize(id)),
@@ -580,16 +641,21 @@ impl MacHost {
             MeetingRequest::Trash(id) => {
                 crate::meeting::trash(&id).map_err(|error| format!("{error:#}"))
             }
-            MeetingRequest::Reveal(id) => {
-                let root = crate::meeting::root().map_err(|error| format!("{error:#}"))?;
-                open_path(&root.join(id));
+            MeetingRequest::Reveal(target) => {
+                // `open -R` selects the exported Markdown in Finder; a
+                // recording folder opens itself.
+                if target.is_markdown() {
+                    crate::meeting::reveal(target.path());
+                } else {
+                    crate::meeting::open_folder(target.path());
+                }
                 Ok(())
             }
             MeetingRequest::RevealFolder => {
                 let folder = crate::app_settings::meeting_output_folder();
                 match std::fs::create_dir_all(&folder) {
                     Ok(()) => {
-                        crate::meeting::reveal(&folder);
+                        crate::meeting::open_folder(&folder);
                         self.folder_error = None;
                     }
                     Err(error) => self.folder_error = Some(error.to_string()),
@@ -610,28 +676,62 @@ impl NativeHost for MacHost {
     fn send(&mut self, request: PlatformRequest) -> Result<(), String> {
         match request {
             PlatformRequest::Permission(PermissionAction::RequestMicrophone) => {
-                crate::onboarding::request_microphone();
+                crate::desktop::onboarding::request_microphone();
             }
             PlatformRequest::Permission(PermissionAction::ShowGuide(kind)) => {
                 // Screen Recording may have been granted since the last
-                // refresh; the refresh below then shows Allowed.
+                // refresh; the refresh below then shows Allowed, or Restart.
                 if kind != PermissionKind::ScreenRecording
-                    || !crate::meeting::screen_recording_permitted()
+                    || crate::capture_host::screen_access()
+                        == crate::capture_host::ScreenAccess::Off
                 {
-                    crate::permission_guide::show(kind);
+                    self.note_permission_asked(kind);
+                    if kind == PermissionKind::Accessibility {
+                        // macOS 27.3 adds an app to System & App Protection
+                        // Override only after it requests posting key events
+                        // (and may show its Privacy & Security notification).
+                        // Below 27.3 the guide's switch already covers it.
+                        crate::desktop::permission_guide::request_post_event_access();
+                    }
+                    crate::desktop::permission_guide::show(kind);
+                }
+            }
+            PlatformRequest::Permission(PermissionAction::ResetAndPrompt(kind)) => {
+                if let Some(slot) = stale_slot(kind)
+                    && !self.resetting[slot]
+                {
+                    // A reset starts a fresh grant cycle: the next grant may
+                    // spend the one 27.3 keystroke restart again.
+                    if kind == PermissionKind::Accessibility
+                        && crate::desktop::permission_guide::split_accessibility()
+                    {
+                        crate::desktop::onboarding::clear_post_event_restart();
+                    }
+                    self.resetting[slot] = true;
+                    self.stale[slot].note_asked(Instant::now());
+                    let tx = self.reset_tx.clone();
+                    let wake = self.wake.clone();
+                    crate::desktop::permission_guide::reset_and_reopen_async(kind, move |done| {
+                        let _ = tx.send(done);
+                        wake();
+                    });
                 }
             }
             PlatformRequest::Permission(PermissionAction::Restart) => {
-                if !crate::onboarding::spawn_relaunch() {
+                if !crate::desktop::onboarding::spawn_relaunch() {
                     return Err("could not restart Hex".into());
                 }
                 crate::macos_rune::quit();
             }
             PlatformRequest::SystemAudio => {
+                self.note_permission_asked(PermissionKind::SystemAudio);
+                crate::desktop::permission_guide::clear_legacy_entries_async(
+                    PermissionKind::SystemAudio,
+                );
                 // macOS prompts once; after that the switch is in System
                 // Settings, with the guide beside it.
                 if !crate::meeting::request_system_audio_access() {
-                    crate::permission_guide::show(PermissionKind::SystemAudio);
+                    crate::desktop::permission_guide::show(PermissionKind::SystemAudio);
                 }
             }
             PlatformRequest::SetLaunchAtLogin(enabled) => {
@@ -640,59 +740,32 @@ impl NativeHost for MacHost {
             PlatformRequest::OpenLoginItemSettings => {
                 let _ = self.request_login(LoginItemRequest::OpenSettings);
             }
-            PlatformRequest::InstallHexMicrophone => crate::hex_microphone::install_driver_async(),
-            PlatformRequest::UninstallHexMicrophone => {
-                crate::hex_microphone::uninstall_driver_async()
-            }
+            PlatformRequest::InstallHexMicrophone
+            | PlatformRequest::UninstallHexMicrophone
+            | PlatformRequest::SetTuning(_)
+            | PlatformRequest::HexMicrophoneDemo(_) => voice_filter_request(request),
             PlatformRequest::Meeting(request) => self.meeting(request)?,
             PlatformRequest::Calendar(CalendarRequest::Connect) => self.calendar.connect(),
             PlatformRequest::Calendar(CalendarRequest::OpenPrivacySettings) => {
                 self.calendar.opening_privacy_settings();
                 crate::calendar::open_privacy_settings();
             }
-            PlatformRequest::CreateCommandsConfig => {
-                if self.workspace.is_none() {
-                    let (sender, receiver) = mpsc::sync_channel(1);
-                    std::thread::spawn(move || {
-                        let result = crate::personal_commands::initialize_workspace()
-                            .map_err(|error| format!("{error:#}"));
-                        let _ = sender.send(result);
-                    });
-                    self.workspace = Some(receiver);
-                    self.workspace_error = None;
-                }
-            }
-            PlatformRequest::OpenCommandsConfig => open_path(&self.workspace_path),
-            PlatformRequest::RetryCommandModel => self
-                .runtime()?
-                .recognition(crate::recognition::RecognitionControl::RetryCommands)?,
             PlatformRequest::Relaunch => {
-                if let Err(error) = crate::onboarding::record_relaunch(crate::onboarding::unix_ms())
-                {
+                if let Err(error) = crate::desktop::onboarding::record_relaunch(
+                    crate::desktop::onboarding::unix_ms(),
+                ) {
                     tracing::warn!(%error, "could not record the onboarding relaunch");
                 }
-                if !crate::onboarding::spawn_relaunch() {
+                if !crate::desktop::onboarding::spawn_relaunch() {
                     return Err("could not relaunch Hex".into());
                 }
                 crate::macos_rune::quit();
             }
-            PlatformRequest::SetTuning(tuning) => {
-                crate::hex_microphone::update_tuned_config(|current| *current = tuning);
-            }
-            PlatformRequest::HexMicrophoneDemo(request) => match request {
-                DemoRequest::Record => crate::hex_microphone::start_demo_recording(),
-                DemoRequest::StopRecording => crate::hex_microphone::stop_demo_recording(),
-                DemoRequest::SelectSource(source) => {
-                    crate::hex_microphone::select_demo_source(source)
-                }
-                DemoRequest::Play(track) => crate::hex_microphone::play_demo_track(track),
-                DemoRequest::StopPlayback => crate::hex_microphone::stop_demo_playback(),
-            },
             PlatformRequest::ConfigureHud(lab) => configure_hud(&self.runtime()?, lab),
             PlatformRequest::TuneHud(lab) => tune_hud(&self.runtime()?, lab),
             PlatformRequest::EndHudDemo => self
                 .runtime()?
-                .indicator(crate::dictation_indicator::DictationIndicatorEvent::Reset),
+                .indicator(crate::dictation::indicator::DictationIndicatorEvent::Reset),
             PlatformRequest::SaveDotScope(tuning) => {
                 tuning.save().map_err(|error| format!("{error:#}"))?;
             }
@@ -706,13 +779,19 @@ impl NativeHost for MacHost {
 
     fn poll(&mut self, state: &mut PlatformState) -> bool {
         let mut changed = false;
+        for &kind in &state.permissions_shown {
+            crate::desktop::permission_guide::clear_legacy_entries_async(kind);
+        }
+        while let Ok(kind) = self.reset_rx.try_recv() {
+            self.finish_permission_reset(kind);
+            state.clear_stale(kind);
+            changed = true;
+        }
         // The playground's HUD stories change the tuning HUD Lab shows.
-        if let Some(tuning) = state.hud.dot_scope {
-            let shared = crate::dot_scope::lab();
-            if shared != tuning {
-                state.hud.dot_scope = Some(shared);
-                changed = true;
-            }
+        let shared = crate::rune_hud::dot_scope::lab();
+        if shared != state.hud.tuning {
+            state.hud.tuning = shared;
+            changed = true;
         }
         if let Some(login) = &mut self.login {
             match login.poll() {
@@ -736,20 +815,6 @@ impl NativeHost for MacHost {
                 }
             }
         }
-        if let Some(receiver) = &self.workspace
-            && let Ok(result) = receiver.try_recv()
-        {
-            self.workspace = None;
-            match result {
-                Ok(path) => {
-                    self.workspace_path = path;
-                    self.workspace_error = None;
-                    self.commands = build_commands();
-                }
-                Err(error) => self.workspace_error = Some(error),
-            }
-            changed = true;
-        }
         if let Some(choice) = self.folder_choice.as_ref().and_then(|p| p.poll()) {
             self.folder_choice = None;
             match choice {
@@ -759,21 +824,8 @@ impl NativeHost for MacHost {
             }
             changed = true;
         }
-        // The Voice Filter pane's demo moves every frame while it records or
-        // plays; nothing decodes or renders while the Voice Filter is off.
-        let voice_filter = crate::app_settings::hex_microphone_enabled();
-        if voice_filter
-            && (state.demo.is_none()
-                || crate::hex_microphone::demo_is_busy()
-                || crate::hex_microphone::demo_recompute_is_running()
-                || state
-                    .demo
-                    .as_ref()
-                    .is_some_and(|demo| demo.is_recording || demo.playing.is_some()))
-        {
-            state.demo = Some(crate::hex_microphone::demo_snapshot());
-            changed = true;
-        }
+        let refresh = Instant::now() >= self.refresh_at;
+        changed |= poll_voice_filter(state, refresh);
         #[cfg(hex_capture)]
         {
             changed |= self.scrawl.poll(state, Instant::now() >= self.refresh_at);
@@ -798,12 +850,17 @@ impl NativeHost for MacHost {
         }
         changed |= self.calendar.poll(&mut state.calendar);
         changed |= update(
-            &mut state.tuning,
-            crate::hex_microphone::current_tuned_config(),
+            &mut state.accessibility_renamed,
+            crate::desktop::permission_guide::list_name(PermissionKind::Accessibility)
+                != "Accessibility",
         );
         changed |= update(
-            &mut state.accessibility_renamed,
-            crate::permission_guide::list_name(PermissionKind::Accessibility) != "Accessibility",
+            &mut state.accessibility_drag_supported,
+            crate::desktop::permission_guide::drag_supported(PermissionKind::Accessibility),
+        );
+        changed |= update(
+            &mut state.accessibility_split,
+            crate::desktop::permission_guide::split_accessibility(),
         );
         changed |= update(
             &mut state.activity_log,
@@ -811,53 +868,91 @@ impl NativeHost for MacHost {
                 .ok()
                 .map(|logs| logs.join("live.ndjson")),
         );
-        let permissions = crate::onboarding::status_with_transcription_model(
+        let permissions = crate::desktop::onboarding::status_with_transcription_model(
             state.permissions.transcription_model,
         );
         let system_audio = crate::meeting::system_audio_ready();
         changed |= update(&mut state.permissions, permissions);
         changed |= update(&mut state.system_audio, system_audio);
+        // Below 27.3 there is no marker to read or clear, so neither the stat
+        // nor the removal runs.
+        if state.accessibility_split {
+            if state.accessibility_restart_done
+                && permissions.accessibility == PermissionState::Ready
+            {
+                // The grant is in: a later revocation may spend another restart.
+                crate::desktop::onboarding::clear_post_event_restart();
+            }
+            changed |= update(
+                &mut state.accessibility_restart_done,
+                crate::desktop::onboarding::post_event_restart_recorded(),
+            );
+        }
+        // A Screen Recording guide has nothing left to point at once Hex can
+        // record, or knows it must restart to: the guide's own preflight
+        // keeps the answer it read at launch, so the read that saw the grant
+        // closes it. It is watched while it shows, like the pane's row.
+        let screen_recording_guide =
+            crate::desktop::permission_guide::active(PermissionKind::ScreenRecording);
+        let screen_access = if screen_recording_guide
+            || state
+                .permissions_shown
+                .contains(&PermissionKind::ScreenRecording)
+        {
+            crate::capture_host::screen_access_watched()
+        } else {
+            crate::capture_host::screen_access()
+        };
+        if screen_recording_guide
+            && crate::desktop::permission_guide::screen_recording_answered(screen_access)
+        {
+            crate::desktop::permission_guide::close(PermissionKind::ScreenRecording);
+        }
         let asked_len = state.permissions_asked.len();
         state.permissions_asked.retain(|kind| match kind {
             PermissionKind::Microphone => permissions.microphone != PermissionState::Ready,
             PermissionKind::Accessibility => permissions.accessibility != PermissionState::Ready,
             PermissionKind::SystemAudio => !system_audio,
-            PermissionKind::ScreenRecording => !crate::meeting::screen_recording_permitted(),
+            PermissionKind::ScreenRecording => {
+                screen_access == crate::capture_host::ScreenAccess::Off
+            }
         });
         changed |= state.permissions_asked.len() != asked_len;
-        changed |= update(&mut state.login_item_checking, self.login_checking);
-        changed |= update(
-            &mut state.hex_microphone,
-            voice_filter.then(crate::hex_microphone::status),
-        );
-        changed |= update(
-            &mut state.command_model,
-            match crate::recognition::command_model_status() {
-                crate::recognition::CommandModelStatus::Disabled => CommandModel::Disabled,
-                crate::recognition::CommandModelStatus::Loading => CommandModel::Loading,
-                crate::recognition::CommandModelStatus::Ready => CommandModel::Ready,
-                crate::recognition::CommandModelStatus::Failed => CommandModel::Failed,
-            },
-        );
-        if state.commands != self.commands {
-            state.commands.clone_from(&self.commands);
-            changed = true;
+        let now = Instant::now();
+        let focus = (self.returning.is_pending()
+            || self.stale.iter().any(StalePermissionTracker::is_waiting))
+        .then(crate::desktop::permission_guide::settings_focus)
+        .unwrap_or_default();
+        let mut next_stale = Vec::new();
+        for (kind, untrusted) in [
+            (
+                PermissionKind::Accessibility,
+                matches!(
+                    permissions.accessibility,
+                    PermissionState::NeedsRequest | PermissionState::NeedsSettings
+                ),
+            ),
+            (PermissionKind::SystemAudio, !system_audio),
+            (PermissionKind::ScreenRecording, {
+                screen_access == crate::capture_host::ScreenAccess::Off
+            }),
+        ] {
+            let Some(slot) = stale_slot(kind) else {
+                continue;
+            };
+            if !untrusted && self.stale[slot].is_waiting() {
+                self.returning.note_granted(now);
+            }
+            if !self.resetting[slot] && self.stale[slot].poll(now, untrusted, focus) {
+                next_stale.push(kind);
+            }
         }
-        let workspace = if self.workspace.is_some() {
-            Workspace::Creating
-        } else if self.workspace_error.is_some() {
-            Workspace::Error
-        } else if crate::personal_commands::workspace_configured() {
-            Workspace::Ready
-        } else {
-            Workspace::Missing
-        };
-        changed |= update(&mut state.workspace, workspace);
-        changed |= update(
-            &mut state.workspace_path,
-            self.workspace_path.display().to_string(),
-        );
-        changed |= update(&mut state.workspace_error, self.workspace_error.clone());
+        if self.returning.poll(now, focus) {
+            tracing::info!("permission granted in System Settings; bringing Hex back");
+            crate::macos_rune::bring_window_forward();
+        }
+        changed |= update(&mut state.permissions_stale, next_stale);
+        changed |= update(&mut state.login_item_checking, self.login_checking);
         changed |= update(
             &mut state.notes,
             *self.notes.get_or_insert_with(notes_availability),
@@ -872,9 +967,11 @@ impl NativeHost for MacHost {
 
     fn tour_inputs(&mut self, practicing: bool) -> Vec<Input> {
         let mut inputs = Vec::new();
-        if crate::onboarding::take_listener_failure() {
+        if crate::desktop::onboarding::take_listener_failure() {
             inputs.push(Input::ListenerFailed {
-                relaunch_allowed: crate::onboarding::relaunch_allowed(crate::onboarding::unix_ms()),
+                relaunch_allowed: crate::desktop::onboarding::relaunch_allowed(
+                    crate::desktop::onboarding::unix_ms(),
+                ),
             });
         }
         if !practicing {
@@ -889,10 +986,6 @@ impl NativeHost for MacHost {
             inputs.extend(practice.observations().into_iter().map(Input::Dictation));
         }
         inputs
-    }
-
-    fn practice_level(&self) -> f32 {
-        crate::dictation_indicator::recent_peak()
     }
 }
 
@@ -1155,8 +1248,10 @@ fn upcoming_meeting(meeting: &crate::calendar::CalendarMeeting, now_ms: i64) -> 
 fn save_calendar_connected() -> Result<(), String> {
     let mut settings =
         crate::app_settings::AppSettings::load().map_err(|error| format!("{error:#}"))?;
+    let base = settings.clone();
     settings.meetings.calendar.connected = true;
-    settings.save().map_err(|error| format!("{error:#}"))?;
+    base.update(&settings)
+        .map_err(|error| format!("{error:#}"))?;
     match crate::macos_rune::runtime() {
         Some(runtime) => runtime
             .send(Request::ReloadSettings)
@@ -1166,171 +1261,11 @@ fn save_calendar_connected() -> Result<(), String> {
     Ok(())
 }
 
-/// The Meetings pane's listing from the read-only store query, rescanned at
-/// most once a second; unchanged meeting folders come from its cache.
-#[derive(Default)]
-struct MeetingFeed {
-    library: Option<crate::meeting::query::Library>,
-    scan_at: Option<Instant>,
-    shown: Option<Result<Vec<Meeting>, String>>,
-}
-
-impl MeetingFeed {
-    fn poll(&mut self) -> Option<Result<Vec<Meeting>, String>> {
-        let now = Instant::now();
-        if self.scan_at.is_some_and(|at| now < at) {
-            return None;
-        }
-        self.scan_at = Some(now + PLATFORM_REFRESH);
-        let listed = self.scan();
-        if self.shown.as_ref() == Some(&listed) {
-            return None;
-        }
-        self.shown = Some(listed.clone());
-        Some(listed)
-    }
-
-    fn scan(&mut self) -> Result<Vec<Meeting>, String> {
-        let library = match &self.library {
-            Some(library) => library,
-            None => {
-                let root = crate::meeting::root().map_err(|error| format!("{error:#}"))?;
-                self.library
-                    .insert(crate::meeting::query::Library::new(root))
-            }
-        };
-        let scan = library.scan().map_err(|error| format!("{error:#}"))?;
-        let now_ms = crate::events::now_ms();
-        Ok(scan
-            .meetings
-            .iter()
-            .map(|meeting| pane_meeting(meeting, now_ms))
-            .collect())
-    }
-}
-
-/// A stored meeting as the pane shows it.
-fn pane_meeting(meeting: &crate::meeting::query::Meeting, now_ms: u64) -> Meeting {
-    use crate::meeting::MeetingStatus;
-    let manifest = &meeting.manifest;
-    let transcript = if meeting.entries.is_empty() && !meeting.warnings.is_empty() {
-        Transcript::Unavailable(meeting.warnings.join("\n"))
-    } else {
-        Transcript::Loaded(turns(&meeting.entries))
-    };
-    Meeting {
-        id: meeting.id.clone(),
-        title: meeting.title(),
-        status: match meeting.status {
-            MeetingStatus::Starting => Status::Starting,
-            MeetingStatus::Recording => Status::Recording,
-            MeetingStatus::Transcribing => Status::Transcribing,
-            MeetingStatus::Complete => Status::Complete,
-            MeetingStatus::Interrupted => Status::Interrupted,
-            MeetingStatus::Failed => Status::Failed,
-        },
-        day: crate::meeting::day_label(meeting.start_ms(), now_ms),
-        clock: crate::meeting::clock(meeting.start_ms()),
-        duration_ms: meeting.duration_ms(now_ms),
-        app: manifest.app.clone(),
-        summary: manifest
-            .notes
-            .as_ref()
-            .map(|notes| notes.summary.clone())
-            .filter(|summary| !summary.is_empty()),
-        notes_running: crate::meeting::notes_in_progress(&meeting.id),
-        has_markdown: manifest
-            .export_path
-            .as_ref()
-            .is_some_and(|path| path.exists()),
-        error: manifest.error.clone(),
-        export_error: manifest.export_error.clone(),
-        notes_error: manifest.notes_error.clone(),
-        live_error: manifest.live_transcription_error.clone(),
-        transcript,
-        // Sections come from the transcript lines, not the merged turns, as
-        // the menu bar and `hex meetings show --chapter` read them.
-        chapters: meeting
-            .chapter_views(now_ms)
-            .iter()
-            .map(|view| super::meetings::Chapter {
-                title: view.chapter.title.clone(),
-                summary: view.chapter.summary.clone(),
-                start_ms: view.chapter.start_ms,
-                markdown: view.markdown(),
-            })
-            .collect(),
-    }
-}
-
-/// Speaker turns, marking silences of 30 s or more.
-fn turns(entries: &[crate::meeting::TranscriptEntry]) -> Vec<Turn> {
-    let mut previous_end: Option<u64> = None;
-    crate::meeting::coalesce_transcript(entries.iter().cloned())
-        .into_iter()
-        .map(|turn| {
-            let pause_before_ms = previous_end
-                .map(|end| turn.start_ms.saturating_sub(end))
-                .filter(|pause| *pause >= 30_000);
-            previous_end = Some(previous_end.map_or(turn.end_ms, |end| end.max(turn.end_ms)));
-            Turn {
-                mine: turn.source == crate::meeting::MeetingSource::Microphone,
-                start_ms: turn.start_ms,
-                text: turn.text,
-                pause_before_ms,
-            }
-        })
-        .collect()
-}
-
-/// The listener's dictation outcomes logged since the practice step began.
-struct PracticeFeed {
-    reader: crate::events::EventReader,
-    since_ms: u64,
-}
-
-impl PracticeFeed {
-    fn new(event_path: &std::path::Path) -> Self {
-        Self {
-            reader: crate::events::EventReader::open(event_path),
-            since_ms: crate::events::now_ms(),
-        }
-    }
-
-    fn observations(&mut self) -> Vec<Observation> {
-        use crate::events::{DictationPhase, VoiceEvent};
-        if let Err(error) = self.reader.refresh() {
-            tracing::warn!(%error, "could not read dictation events for practice");
-            return Vec::new();
-        }
-        let since_ms = self.since_ms;
-        self.reader
-            .drain()
-            .filter_map(|event| match event {
-                VoiceEvent::Dictation {
-                    timestamp_ms,
-                    phase,
-                    ..
-                } if timestamp_ms >= since_ms => Some(match phase {
-                    DictationPhase::Started => Observation::Started,
-                    DictationPhase::Transcribing => Observation::Transcribing,
-                    DictationPhase::Discarded => Observation::Discarded,
-                    DictationPhase::Cancelled => Observation::Cancelled,
-                    DictationPhase::Pasted | DictationPhase::Edited => Observation::Pasted,
-                    DictationPhase::Failed(_) => Observation::Failed,
-                    _ => return None,
-                }),
-                _ => None,
-            })
-            .collect()
-    }
-}
-
 /// Opens the folder panel beside the window, starting at the current
 /// meetings folder.
-fn choose_folder() -> crate::file_dialog::Pending {
-    use crate::file_dialog::{Dialog, Target};
-    crate::file_dialog::open(
+fn choose_folder() -> crate::desktop::file_dialog::Pending {
+    use crate::desktop::file_dialog::{Dialog, Target};
+    crate::desktop::file_dialog::open(
         Dialog {
             title: tr("Transcript folder").into(),
             target: Target::Folder,
@@ -1345,7 +1280,7 @@ fn choose_folder() -> crate::file_dialog::Pending {
 #[cfg(hex_capture)]
 #[derive(Default)]
 struct ScrawlHost {
-    folder_choice: Option<crate::file_dialog::Pending>,
+    folder_choice: Option<crate::desktop::file_dialog::Pending>,
     folder_error: Option<String>,
 }
 
@@ -1354,14 +1289,14 @@ impl ScrawlHost {
     fn send(&mut self, request: super::platform::ScrawlRequest) {
         use super::platform::ScrawlRequest;
         match request {
-            // `send` moves the next refresh to now.
-            ScrawlRequest::Refresh => {}
+            // The pane opened or the window became key: read now.
+            ScrawlRequest::Refresh => crate::capture_host::invalidate_screen_access(),
             ScrawlRequest::QuitScrawl => crate::capture_host::quit_scrawl(),
             ScrawlRequest::RevealFolder => {
                 let folder = crate::app_settings::capture_settings().captures_dir();
                 match std::fs::create_dir_all(&folder) {
                     Ok(()) => {
-                        crate::meeting::reveal(&folder);
+                        crate::meeting::open_folder(&folder);
                         self.folder_error = None;
                     }
                     Err(error) => self.folder_error = Some(error.to_string()),
@@ -1369,10 +1304,10 @@ impl ScrawlHost {
             }
             ScrawlRequest::ChooseFolder => {
                 if self.folder_choice.is_none() {
-                    use crate::file_dialog::{Dialog, Target};
-                    self.folder_choice = Some(crate::file_dialog::open(
+                    use crate::desktop::file_dialog::{Dialog, Target};
+                    self.folder_choice = Some(crate::desktop::file_dialog::open(
                         Dialog {
-                            title: tr("Captures folder").into(),
+                            title: tr("Annotations folder").into(),
                             target: Target::Folder,
                             directory: Some(crate::app_settings::capture_settings().captures_dir()),
                         },
@@ -1386,9 +1321,6 @@ impl ScrawlHost {
     /// The pane shows while the `capture` experiment is on; `refresh` also
     /// rereads the permission and whether Scrawl runs.
     fn poll(&mut self, state: &mut PlatformState, refresh: bool) -> bool {
-        if !crate::app_settings::capture_available() {
-            return state.scrawl.take().is_some();
-        }
         let mut changed = state.scrawl.is_none();
         let view = state.scrawl.get_or_insert_default();
         if let Some(choice) = self.folder_choice.as_ref().and_then(|p| p.poll()) {
@@ -1409,7 +1341,19 @@ impl ScrawlHost {
         if !(refresh || changed) {
             return changed;
         }
-        let screen_recording = crate::meeting::screen_recording_permitted();
+        // The row on screen follows the grant within seconds; without it an
+        // idle read stands, so no helper runs just because a window polls.
+        let screen = if state
+            .permissions_shown
+            .contains(&PermissionKind::ScreenRecording)
+        {
+            crate::capture_host::screen_access_watched()
+        } else {
+            crate::capture_host::screen_access()
+        };
+        let screen_recording = screen == crate::capture_host::ScreenAccess::Allowed;
+        let needs_restart = screen == crate::capture_host::ScreenAccess::NeedsRestart;
+        changed |= update(&mut view.screen_needs_restart, needs_restart);
         let running = crate::capture_host::scrawl_running();
         changed |= update(&mut view.screen_recording, screen_recording);
         changed |= update(&mut view.scrawl_running, running);
@@ -1423,11 +1367,15 @@ impl ScrawlHost {
 /// Saves one change to the settings; the runtime publishes it to the
 /// window.
 #[cfg(hex_capture)]
-fn save_settings(change: impl FnOnce(&mut crate::app_settings::AppSettings)) -> Result<(), String> {
+pub(in crate::rune_ui) fn save_settings(
+    change: impl FnOnce(&mut crate::app_settings::AppSettings),
+) -> Result<(), String> {
     let mut settings =
         crate::app_settings::AppSettings::load().map_err(|error| format!("{error:#}"))?;
+    let base = settings.clone();
     change(&mut settings);
-    settings.save().map_err(|error| format!("{error:#}"))?;
+    base.update(&settings)
+        .map_err(|error| format!("{error:#}"))?;
     if let Some(runtime) = crate::macos_rune::runtime() {
         runtime
             .send(Request::ReloadSettings)
@@ -1440,8 +1388,10 @@ fn save_settings(change: impl FnOnce(&mut crate::app_settings::AppSettings)) -> 
 fn save_meetings_folder(folder: PathBuf) -> Result<(), String> {
     let mut settings =
         crate::app_settings::AppSettings::load().map_err(|error| format!("{error:#}"))?;
+    let base = settings.clone();
     settings.meetings.output_folder = Some(folder);
-    settings.save().map_err(|error| format!("{error:#}"))?;
+    base.update(&settings)
+        .map_err(|error| format!("{error:#}"))?;
     if let Some(runtime) = crate::macos_rune::runtime() {
         runtime
             .send(Request::ReloadSettings)
@@ -1452,23 +1402,13 @@ fn save_meetings_folder(folder: PathBuf) -> Result<(), String> {
 
 /// Shows HUD Lab's tuning and demonstrated state on the dictation HUD.
 fn configure_hud(runtime: &RuntimeHandle, lab: HudLab) {
-    use crate::dictation_indicator::DictationIndicatorEvent as Event;
+    use crate::dictation::indicator::DictationIndicatorEvent as Event;
     tune_hud(runtime, lab);
     runtime.indicator(Event::Reset);
     match lab.demo {
         HudDemo::Recording => {
-            for job_id in 0..lab.queued as u64 {
-                runtime.indicator(Event::Submitted { job_id });
-                runtime.indicator(Event::Transcribing { job_id });
-            }
             runtime.indicator(Event::Started);
-            runtime.indicator(Event::Meter {
-                average: 0.08,
-                peak: 0.42,
-            });
-            if lab.dot_scope.is_some() {
-                runtime.indicator(Event::DemoVoice);
-            }
+            runtime.indicator(Event::DemoVoice);
         }
         HudDemo::Transcribing | HudDemo::Processing => {
             runtime.indicator(Event::Submitted { job_id: 0 });
@@ -1477,32 +1417,14 @@ fn configure_hud(runtime: &RuntimeHandle, lab: HudLab) {
             } else {
                 Event::Processing { job_id: 0 }
             });
-            for job_id in 1..=lab.queued as u64 {
-                runtime.indicator(Event::Submitted { job_id });
-                runtime.indicator(Event::Transcribing { job_id });
-            }
         }
     }
 }
 
 /// Applies HUD Lab's tuning to whatever the HUD shows.
 fn tune_hud(runtime: &RuntimeHandle, lab: HudLab) {
-    use crate::dictation_indicator::{DictationIndicatorEvent as Event, HudTuning};
-    let t = lab.tuning;
-    runtime.indicator(Event::Configure(HudTuning {
-        style: t.style,
-        line_count: t.line_count,
-        curvature: t.curvature,
-        speed: t.speed,
-        sharpness: t.sharpness,
-        glow: t.glow,
-        depth: t.depth,
-        light_angle: t.light_angle,
-        outline: t.outline,
-    }));
-    if let Some(tuning) = lab.dot_scope {
-        runtime.indicator(Event::ConfigureDotScope(tuning));
-    }
+    use crate::dictation::indicator::DictationIndicatorEvent as Event;
+    runtime.indicator(Event::ConfigureDotScope(lab.tuning));
 }
 
 fn update<T: PartialEq>(slot: &mut T, value: T) -> bool {
@@ -1512,26 +1434,6 @@ fn update<T: PartialEq>(slot: &mut T, value: T) -> bool {
         *slot = value;
         true
     }
-}
-
-fn build_commands() -> Vec<CatalogCommand> {
-    let mut commands: Vec<CatalogCommand> = crate::config::voice_control()
-        .catalog()
-        .into_iter()
-        .map(|command| CatalogCommand {
-            task: command_task(&command),
-            scope: command.scope,
-            phrase: command.phrase,
-            aliases: command.aliases,
-            description: command.description,
-            id: command.id,
-        })
-        .collect();
-    match crate::personal_commands::load_status() {
-        Ok(status) => commands.extend(personal_catalog(&status)),
-        Err(error) => tracing::debug!(%error, "personal commands are unavailable"),
-    }
-    commands
 }
 
 fn notes_availability() -> NotesAvailability {
@@ -1546,72 +1448,11 @@ fn notes_availability() -> NotesAvailability {
     }
 }
 
-fn open_path(path: &std::path::Path) {
-    if let Err(error) = std::process::Command::new("/usr/bin/open")
-        .arg(path)
-        .spawn()
-    {
-        tracing::error!(%error, path = %path.display(), "could not open path");
-    }
-}
-
-/// The catalog group a compiled command is listed under.
-fn command_task(command: &CommandInfo) -> String {
-    if let Some(group) = &command.group {
-        return group.clone();
-    }
-    if command.id.starts_with("mode.") {
-        tr("Voice control").into()
-    } else if command.id.starts_with("dictation.") {
-        tr("Dictation").into()
-    } else if command.id.starts_with("meeting.") {
-        tr("Meetings").into()
-    } else {
-        match command.description.as_str() {
-            "Open application" => tr("Open applications"),
-            "Open website" => tr("Open websites"),
-            "Navigate active tab" => tr("Browser navigation"),
-            "Use keyboard shortcut" => tr("Keyboard"),
-            "Use application shortcut" | "Open application destination" => {
-                tr("Application navigation")
-            }
-            _ => tr("Other"),
-        }
-        .into()
-    }
-}
-
-fn personal_catalog(status: &crate::personal_commands::StatusSnapshot) -> Vec<CatalogCommand> {
-    use crate::personal_commands::StatusContext;
-    status
-        .catalog
-        .iter()
-        .filter_map(|command| {
-            let (phrase, aliases) = command.phrases.split_first()?;
-            Some(CatalogCommand {
-                task: command.group.clone(),
-                scope: match &command.context {
-                    StatusContext::Global => CommandScope::Global,
-                    StatusContext::Application { application } => {
-                        CommandScope::Application(application.clone())
-                    }
-                    StatusContext::BrowserHost { browser_host } => {
-                        CommandScope::Browser(browser_host.clone())
-                    }
-                },
-                phrase: phrase.clone(),
-                aliases: aliases.to_vec(),
-                description: command.description.clone(),
-                id: command.id.clone(),
-            })
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::hotkey_keys::hotkey_key_named;
     use super::*;
-    use crate::app_settings::ModifierSide;
+    use crate::app_settings::{ISO_SECTION_KEY_CODE, MICROPHONE_KEY_CODE, ModifierSide};
 
     #[test]
     fn paste_last_needs_a_key() {
@@ -1657,139 +1498,6 @@ mod tests {
     }
 
     #[test]
-    fn the_meeting_feed_lists_stored_meetings_once_until_they_change() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/meetings");
-        let mut feed = MeetingFeed {
-            library: Some(crate::meeting::query::Library::new(root)),
-            ..MeetingFeed::default()
-        };
-        let meetings = feed.poll().expect("the first poll lists").unwrap();
-        let ids: Vec<_> = meetings.iter().map(|meeting| meeting.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "1790001000000-1003",
-                "1790000500000-1002",
-                "1790000000000-1001"
-            ],
-            "newest first, without the unreadable folder"
-        );
-        let standup = &meetings[0];
-        assert_eq!(standup.status, Status::Interrupted, "an unlocked recording");
-        let review = &meetings[1];
-        assert_eq!(review.title, "Roadmap review");
-        let Transcript::Loaded(turns) = &review.transcript else {
-            panic!("the roadmap review has a transcript");
-        };
-        assert!(!turns[0].mine && turns[1].mine);
-        assert_eq!(turns.last().unwrap().pause_before_ms, Some(42_000));
-        feed.scan_at = None;
-        assert!(
-            feed.poll().is_none(),
-            "an unchanged listing is not sent again"
-        );
-    }
-
-    #[test]
-    fn copy_section_matches_the_menu_bar_and_the_cli() {
-        let root = std::env::temp_dir().join(format!(
-            "hex-copy-section-{}-{}",
-            std::process::id(),
-            crate::events::now_ms()
-        ));
-        let id = "1790003000000-1005";
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/meetings-chapters")
-            .join(id);
-        let directory = root.join(id);
-        std::fs::create_dir_all(&directory).unwrap();
-        std::fs::copy(
-            fixture.join("manifest.json"),
-            directory.join("manifest.json"),
-        )
-        .unwrap();
-        // One speaker's two lines join into one turn across the boundary
-        // at 06:30; the second line belongs to the chapter after.
-        let line = |start_ms: u64, end_ms: u64, text: &str| crate::meeting::TranscriptEntry {
-            source: crate::meeting::MeetingSource::Microphone,
-            start_ms,
-            end_ms,
-            text: text.into(),
-        };
-        let entries = [
-            line(181_000, 188_000, "Next, the motion lint."),
-            line(386_000, 389_000, "That settles the lint."),
-            line(390_500, 397_000, "Last thing: a name for the chat app."),
-        ];
-        let ndjson = entries
-            .iter()
-            .map(|entry| serde_json::to_string(entry).unwrap() + "\n")
-            .collect::<String>();
-        std::fs::write(directory.join("transcript.ndjson"), ndjson).unwrap();
-
-        let library = crate::meeting::query::Library::new(&root);
-        let meeting = library.meeting(id).unwrap();
-        let now_ms = crate::events::now_ms();
-        let pane = pane_meeting(&meeting, now_ms);
-        let chapters = &meeting.manifest.chapters;
-        for (index, chapter) in pane.chapters.iter().enumerate() {
-            // The menu bar's Copy Section (`meeting::section_for_id`).
-            let menu = crate::meeting::section_markdown(
-                &chapters[index],
-                &crate::meeting::chapter_entries(&entries, chapters, index),
-            );
-            assert_eq!(chapter.markdown, menu);
-            let cli = library.chapter_markdown(id, index + 1, now_ms).unwrap();
-            assert!(cli.ends_with(&format!("\n{menu}\n")), "{cli}");
-        }
-        assert!(pane.chapters[1].markdown.contains("That settles the lint."));
-        assert!(!pane.chapters[1].markdown.contains("Last thing"));
-        assert!(pane.chapters[2].markdown.contains("Last thing"));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn practice_hears_dictations_logged_after_it_began() {
-        use crate::events::{DictationPhase, VoiceEvent};
-        let path = std::env::temp_dir().join(format!("hex-practice-{}.ndjson", std::process::id()));
-        let dictation = |timestamp_ms, phase| {
-            serde_json::to_string(&VoiceEvent::Dictation {
-                timestamp_ms,
-                phase,
-                text: String::new(),
-                processing: None,
-                reason: None,
-                timings: None,
-            })
-            .unwrap()
-                + "\n"
-        };
-        std::fs::write(&path, dictation(1, DictationPhase::Started)).unwrap();
-        let mut practice = PracticeFeed::new(&path);
-        let now = practice.since_ms;
-        let log = [
-            dictation(now, DictationPhase::Started),
-            dictation(now + 1, DictationPhase::Transcribing),
-            dictation(now + 2, DictationPhase::Logged),
-            dictation(now + 3, DictationPhase::Edited),
-        ];
-        std::fs::write(&path, dictation(1, DictationPhase::Started) + &log.concat()).unwrap();
-        assert_eq!(
-            practice.observations(),
-            [
-                Observation::Started,
-                Observation::Transcribing,
-                Observation::Pasted
-            ]
-        );
-        assert!(
-            practice.observations().is_empty(),
-            "each event is heard once"
-        );
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
     fn mouse_buttons_record_with_or_without_modifiers() {
         for button in 0..32 {
             for flags in [0, LEFT_OPTION, RIGHT_OPTION | LEFT_COMMAND] {
@@ -1803,13 +1511,15 @@ mod tests {
                 );
                 assert!(capture.flags_changed(0).is_none());
                 let text = crate::control::settings::format_hotkey(&binding);
-                assert_eq!(
-                    crate::control::settings::parse_hotkey(&text, |name| {
-                        hotkey_key_named(name).map_err(str::to_owned)
-                    })
-                    .unwrap(),
-                    binding
-                );
+                let parsed = crate::control::settings::parse_hotkey(&text, |name| {
+                    hotkey_key_named(name).map_err(str::to_owned)
+                });
+                // A bare left click is recorded, then refused (issue 411).
+                if binding.is_bare_primary_click() {
+                    assert!(parsed.is_err());
+                } else {
+                    assert_eq!(parsed.unwrap(), binding);
+                }
             }
         }
         let mut capture = ChordCapture::default();
@@ -1846,17 +1556,18 @@ mod tests {
         assert_eq!(held(capture.flags_changed(LEFT_OPTION)), ["L⌥"]);
         assert_eq!(
             held(capture.flags_changed(LEFT_OPTION | LEFT_COMMAND)),
-            ["L⌥", "L⌘"]
+            ["⌥", "⌘"],
+            "two modifiers record from either side"
         );
         assert_eq!(
             held(capture.flags_changed(LEFT_OPTION)),
-            ["L⌥", "L⌘"],
+            ["⌥", "⌘"],
             "letting one go still shows what releasing records"
         );
         let binding = captured(capture.flags_changed(0)).unwrap();
         assert_eq!(binding.key, None);
-        assert_eq!(binding.modifiers.option, Some(ModifierSide::Left));
-        assert_eq!(binding.modifiers.command, Some(ModifierSide::Left));
+        assert_eq!(binding.modifiers.option, Some(ModifierSide::Either));
+        assert_eq!(binding.modifiers.command, Some(ModifierSide::Either));
         let binding = {
             assert_eq!(held(capture.flags_changed(RIGHT_OPTION)), ["R⌥"]);
             captured(capture.flags_changed(0)).unwrap()
@@ -1868,6 +1579,102 @@ mod tests {
                 .unwrap()
                 .modifiers
                 .function
+        );
+    }
+
+    const RIGHT_COMMAND: u64 = 0x0010_0010;
+
+    #[test]
+    fn with_sided_chords_each_modifier_keeps_its_side() {
+        let mut capture = ChordCapture::with_sides(true);
+        assert_eq!(held(capture.flags_changed(RIGHT_COMMAND)), ["R⌘"]);
+        assert_eq!(
+            held(capture.flags_changed(RIGHT_COMMAND | RIGHT_OPTION)),
+            ["R⌥", "R⌘"]
+        );
+        let binding = captured(capture.flags_changed(0)).unwrap();
+        assert_eq!(binding.key, None);
+        assert_eq!(binding.modifiers.option, Some(ModifierSide::Right));
+        assert_eq!(binding.modifiers.command, Some(ModifierSide::Right));
+        assert_eq!(binding.modifiers.count(), 2);
+        assert_eq!(binding.standalone_side(), None, "no side picker");
+        assert_eq!(binding.keycaps(), ["R⌥", "R⌘"]);
+        let runtime = binding.runtime();
+        assert!(runtime.exact_modifiers(RIGHT_COMMAND | RIGHT_OPTION));
+        assert!(!runtime.exact_modifiers(LEFT_COMMAND | LEFT_OPTION));
+        assert!(!runtime.exact_modifiers(LEFT_COMMAND | RIGHT_OPTION));
+        let restored: HotkeyBinding =
+            serde_json::from_str(&serde_json::to_string(&binding).unwrap()).unwrap();
+        assert_eq!(restored, binding);
+        // It still conflicts with ⌥⌘ from either side, not with the left keys.
+        let either = HotkeyBinding {
+            modifiers: HotkeyModifiers::option_command(),
+            key: None,
+        };
+        assert!(binding.overlaps(&either));
+        assert!(!binding.overlaps(&HotkeyBinding {
+            modifiers: HotkeyModifiers {
+                option: Some(ModifierSide::Left),
+                command: Some(ModifierSide::Left),
+                ..Default::default()
+            },
+            key: None,
+        }));
+    }
+
+    #[test]
+    fn without_sided_chords_two_modifiers_record_from_either_side() {
+        let mut capture = ChordCapture::with_sides(false);
+        capture.flags_changed(RIGHT_COMMAND);
+        assert_eq!(
+            held(capture.flags_changed(RIGHT_COMMAND | RIGHT_OPTION)),
+            ["⌥", "⌘"]
+        );
+        let binding = captured(capture.flags_changed(0)).unwrap();
+        assert_eq!(binding.modifiers, HotkeyModifiers::option_command());
+        assert!(
+            binding
+                .runtime()
+                .exact_modifiers(LEFT_COMMAND | LEFT_OPTION)
+        );
+    }
+
+    #[test]
+    fn both_options_record_as_one_chord_of_two_keys() {
+        let mut capture = ChordCapture::default();
+        assert_eq!(held(capture.flags_changed(RIGHT_OPTION)), ["R⌥"]);
+        assert_eq!(
+            held(capture.flags_changed(LEFT_OPTION | RIGHT_OPTION)),
+            ["L⌥", "R⌥"]
+        );
+        assert_eq!(
+            held(capture.flags_changed(LEFT_OPTION)),
+            ["L⌥", "R⌥"],
+            "the peak stays"
+        );
+        let binding = captured(capture.flags_changed(0)).unwrap();
+        assert_eq!(binding.modifiers.option, Some(ModifierSide::Both));
+        assert_eq!(binding.modifiers.count(), 2);
+        assert_eq!(binding.standalone_side(), None, "no side picker");
+        assert_eq!(
+            crate::control::settings::format_hotkey(&binding),
+            "left-option+right-option"
+        );
+        assert!(!binding.overlaps(&HotkeyBinding {
+            modifiers: HotkeyModifiers {
+                option: Some(ModifierSide::Right),
+                ..Default::default()
+            },
+            key: None,
+        }));
+        assert!(
+            binding.overlaps(&HotkeyBinding::default()),
+            "⌥ takes both too"
+        );
+        assert_eq!(
+            held(capture.flags_changed(LEFT_OPTION | RIGHT_OPTION | LEFT_COMMAND)),
+            ["L⌥", "R⌥", "⌘"],
+            "an extra key shows while held"
         );
     }
 
@@ -1904,10 +1711,188 @@ mod tests {
         let f12 = captured(capture.key_down(111, false, None, FUNCTION)).unwrap();
         assert!(f12.modifiers.is_empty());
         assert_eq!(f12.key.unwrap().label, "F12");
+        // Issue 1138: End, and the other keys that type nothing, record alone.
+        for (code, label) in [
+            (119, "End"),
+            (115, "Home"),
+            (116, "Page Up"),
+            (121, "Page Down"),
+            (114, "Help"),
+        ] {
+            let binding = captured(capture.key_down(code, false, None, FUNCTION)).unwrap();
+            assert!(binding.modifiers.is_empty());
+            assert_eq!(binding.key.as_ref().unwrap().label, label);
+            assert!(binding.runtime().matches_key_press(code, FUNCTION));
+        }
+        assert_eq!(
+            captured(capture.key_down(123, false, None, FUNCTION)),
+            Err(tr("Add a modifier")),
+            "arrows still need one"
+        );
         assert!(matches!(
             capture.key_down(ESCAPE_KEY_CODE, false, None, 0),
             Some(Chord::Cancelled)
         ));
+    }
+
+    /// The recorder names a dead key from the active layout when AppKit gives
+    /// no characters, and with neither it still refuses the key.
+    #[test]
+    fn a_dead_key_records_its_layout_label() {
+        let mut capture = ChordCapture {
+            layout_label: |code| (code == ISO_SECTION_KEY_CODE).then(|| "^".into()),
+            ..Default::default()
+        };
+        let binding =
+            captured(capture.key_down(ISO_SECTION_KEY_CODE, false, None, LEFT_OPTION)).unwrap();
+        assert_eq!(
+            binding.key,
+            Some(HotkeyKey {
+                code: ISO_SECTION_KEY_CODE,
+                label: "^".into()
+            })
+        );
+        assert!(
+            binding
+                .runtime()
+                .matches_key_press(ISO_SECTION_KEY_CODE, LEFT_OPTION)
+        );
+
+        let mut none = ChordCapture::default();
+        assert_eq!(
+            captured(none.key_down(ISO_SECTION_KEY_CODE, false, None, LEFT_OPTION)),
+            Err(tr("Unsupported key"))
+        );
+        assert_eq!(
+            hotkey_key(ISO_SECTION_KEY_CODE, None, || None),
+            Err(tr("Unsupported key"))
+        );
+        assert_eq!(
+            hotkey_key(ISO_SECTION_KEY_CODE, None, || Some("^".into()))
+                .unwrap()
+                .label,
+            "^"
+        );
+    }
+
+    /// The microphone key reaches the recorder through the listener's session
+    /// tap: macOS takes the key before the window's own key events, so
+    /// `recorded_microphone_key` is the whole capture for it, and it records
+    /// the same chord the monitor would.
+    #[test]
+    fn the_microphone_key_records_from_the_listener_tap() {
+        let mut capture = ChordCapture::default();
+        let press = crate::suppression::dictation_key::CapturedMicrophoneKey {
+            code: MICROPHONE_KEY_CODE,
+            repeat: false,
+            flags: FUNCTION,
+        };
+        let binding = captured(recorded_microphone_key(&mut capture, press)).unwrap();
+        assert!(binding.modifiers.is_empty());
+        assert_eq!(
+            binding.key,
+            Some(HotkeyKey {
+                code: MICROPHONE_KEY_CODE,
+                label: "Mic".into()
+            })
+        );
+        assert!(
+            recorded_microphone_key(
+                &mut ChordCapture::default(),
+                crate::suppression::dictation_key::CapturedMicrophoneKey {
+                    repeat: true,
+                    ..press
+                }
+            )
+            .is_none(),
+            "a held key's repeat records nothing"
+        );
+        // One press records one chord, and its release records nothing more.
+        let mut capture = ChordCapture::default();
+        assert!(recorded_microphone_key(&mut capture, press).is_some());
+        assert!(
+            capture.flags_changed(0).is_none(),
+            "the release is not a modifier-only chord"
+        );
+    }
+
+    /// The recorder takes the microphone (dictation) key alone, as it takes
+    /// the section key; Labs › Microphone key alone is enforced by
+    /// `settings::validate` before saving, not by the recorder.
+    #[test]
+    fn the_microphone_key_records_alone() {
+        let mut capture = ChordCapture::default();
+        let binding =
+            captured(capture.key_down(MICROPHONE_KEY_CODE, false, None, FUNCTION)).unwrap();
+        assert!(binding.modifiers.is_empty());
+        assert_eq!(
+            binding.key,
+            Some(HotkeyKey {
+                code: MICROPHONE_KEY_CODE,
+                label: "Mic".into()
+            })
+        );
+        assert!(binding.uses_microphone_key());
+        assert!(
+            binding
+                .runtime()
+                .matches_key_press(MICROPHONE_KEY_CODE, FUNCTION)
+        );
+        assert_eq!(
+            hotkey_key(MICROPHONE_KEY_CODE, None, || None)
+                .unwrap()
+                .label,
+            "Mic"
+        );
+        assert_eq!(
+            hotkey_key_named("microphone").unwrap(),
+            HotkeyKey {
+                code: MICROPHONE_KEY_CODE,
+                label: "Mic".into()
+            }
+        );
+        assert_eq!(hotkey_key_named("mic").unwrap().code, MICROPHONE_KEY_CODE);
+    }
+
+    /// The recorder takes the ISO section key alone, as Linux's does; Labs ›
+    /// § key alone is enforced by `settings::validate` before saving,
+    /// not by the recorder.
+    #[test]
+    fn the_section_key_records_alone() {
+        let mut capture = ChordCapture {
+            layout_label: |_| Some("^".into()),
+            ..Default::default()
+        };
+        let binding = captured(capture.key_down(ISO_SECTION_KEY_CODE, false, None, 0)).unwrap();
+        assert!(binding.modifiers.is_empty());
+        assert_eq!(
+            binding.key,
+            Some(HotkeyKey {
+                code: ISO_SECTION_KEY_CODE,
+                label: "^".into()
+            })
+        );
+        assert!(binding.is_lone_section_key());
+        assert!(binding.runtime().matches_key_press(ISO_SECTION_KEY_CODE, 0));
+        // Another key alone still needs a modifier.
+        assert_eq!(
+            captured(capture.key_down(0, false, Some("a"), 0)),
+            Err(tr("Add a modifier"))
+        );
+    }
+
+    /// Plain ⌫ and Forward Delete reach the window, which turns an optional
+    /// shortcut off with them; with a modifier they record as usual.
+    #[test]
+    fn delete_records_alone_for_the_window_to_turn_a_shortcut_off() {
+        let mut capture = ChordCapture::default();
+        for (code, flags) in [(51, 0), (117, FUNCTION)] {
+            let binding = captured(capture.key_down(code, false, None, flags)).unwrap();
+            assert!(binding.is_bare_erase(), "{code}");
+        }
+        let with_command = captured(capture.key_down(51, false, None, LEFT_COMMAND)).unwrap();
+        assert!(!with_command.is_bare_erase());
+        assert_eq!(with_command.modifiers.command, Some(ModifierSide::Either));
     }
 
     fn calendar_answer(granted: bool, status: CalendarAccess) -> AccessAnswer {

@@ -11,7 +11,7 @@ use super::controls::{
     ButtonKind, Paint, button, note, section, segmented, setting_row, toggle_row,
 };
 use crate::cloud::{ConnectionSettings, Thinking, TranscriptionMode, TranscriptionSettings};
-use crate::linux_context::ScreenContextMode;
+use crate::linux::provider_context::ScreenContextMode;
 use crate::linux_pipeline::{CleanupBackend, PipelineMode, ProviderConfiguration};
 
 #[derive(Default)]
@@ -165,7 +165,7 @@ impl Providers {
             .replacements
             .iter()
             .map(
-                |(phrase, output)| crate::text_replacements::TextReplacement {
+                |(phrase, output)| crate::dictation::text_replacements::TextReplacement {
                     matched_phrase: phrase.text.clone(),
                     output: output.text.clone(),
                 },
@@ -206,6 +206,7 @@ fn field(ui: &Ui, p: Paint, key: &'static str, label: &str, multiline: bool) -> 
     let edit = &ui.providers.fields[key];
     let input = if multiline {
         TextArea::new(edit)
+            .label(label)
             .rows(4)
             .width(None)
             .on_edit(edit_access(move |ui: &mut Ui| {
@@ -215,6 +216,7 @@ fn field(ui: &Ui, p: Paint, key: &'static str, label: &str, multiline: bool) -> 
             .key("input")
     } else {
         TextInput::new(edit)
+            .label(label)
             .width(Some(300.0))
             .on_edit(edit_access(move |ui: &mut Ui| {
                 ui.providers.fields.get_mut(key).unwrap()
@@ -649,6 +651,7 @@ pub(super) fn last_result(ui: &Ui, p: Paint) -> Option<El> {
     let last = ui.providers.last.as_ref()?;
     let mut rows = vec![
         TextArea::new(&ui.providers.last_text)
+            .label("Last dictation transcript")
             .rows(6)
             .width(None)
             .on_edit(|ui: &mut Ui| &mut ui.providers.last_text)
@@ -702,7 +705,7 @@ pub(super) fn last_result(ui: &Ui, p: Paint) -> Option<El> {
                     if let super::Service::Live(backend) = &ui.service
                         && let super::host::Backend::Host(host, _) = backend.as_ref()
                     {
-                        match host.provider_request(crate::linux_service::Request::RetryLast {
+                        match host.provider_request(crate::linux::service::Request::RetryLast {
                             id,
                             cleanup_only,
                         }) {
@@ -731,7 +734,7 @@ pub(super) fn last_result(ui: &Ui, p: Paint) -> Option<El> {
                 if let super::Service::Live(backend) = &ui.service
                     && let super::host::Backend::Host(host, _) = backend.as_ref()
                     && let Err(error) =
-                        host.provider_request(crate::linux_service::Request::ClearLast { id })
+                        host.provider_request(crate::linux::service::Request::ClearLast { id })
                 {
                     ui.error = Some(error.to_string());
                 }

@@ -1,9 +1,9 @@
 name: HEXMobile
 options:
   minimumXcodeGenVersion: 2.46.0
-  bundleIdPrefix: com.kitlangton.hex
+  bundleIdPrefix: anomaly.hex
   deploymentTarget:
-    iOS: "17.0"
+    iOS: "18.0"
   xcodeVersion: "2660"
 packages:
   FluidAudio:
@@ -11,8 +11,11 @@ packages:
     exactVersion: 0.15.5
 settings:
   base:
-    DEVELOPMENT_TEAM: QC99C9JE59
+    DEVELOPMENT_TEAM: 5NZ4Q7NXJ4
     SWIFT_VERSION: 6.0
+    # The compiler finds the interface's strings for the String Catalogs (Localizable.xcstrings).
+    SWIFT_EMIT_LOC_STRINGS: YES
+    LOCALIZATION_PREFERS_STRING_CATALOGS: YES
 targets:
   HEXMobile:
     type: application
@@ -20,25 +23,54 @@ targets:
     sources:
       - HEXMobile
       - HEXShared
+      - HEXActivity
       - path: ../app/AppIcon.icon
         buildPhase: resources
     dependencies:
       - package: FluidAudio
       - target: HEXKeyboard
         embed: true
+      - target: HEXWidgets
+        embed: true
+    configFiles:
+      Debug: HEXMobile/Feedback.xcconfig
+      Release: HEXMobile/Feedback.xcconfig
     info:
       path: HEXMobile/Info.plist
       properties:
-        CFBundleDisplayName: HEX
+        CFBundleDisplayName: Hex
+        # Send feedback's report key, from the build setting (HEXMobile/Feedback.xcconfig).
+        BellhopReportKey: $(BELLHOP_REPORT_KEY)
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CADisableMinimumFrameDurationOnPhone: true
         CFBundleURLTypes:
           - CFBundleTypeRole: Editor
-            CFBundleURLName: com.kitlangton.hex.mobile.keyboard-session
+            CFBundleURLName: anomaly.hex.mobile.keyboard-session
             CFBundleURLSchemes:
               - hex-dictation
-        NSMicrophoneUsageDescription: HEX records only while you dictate and transcribes the recording locally on this iPhone.
-        NSSpeechRecognitionUsageDescription: HEX uses Apple's on-device SpeechTranscriber to turn your temporary recording into text.
+        # Hex words files (docs/specs/hex-words.md): AirDrop, Files and Open in Hex copy them
+        # into Documents/Inbox, and the review sheet reads them (HexInbox).
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Hex words file
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Owner
+            LSItemContentTypes:
+              - anomaly.hex.words
+        LSSupportsOpeningDocumentsInPlace: false
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: anomaly.hex.words
+            UTTypeDescription: Hex words file
+            UTTypeConformsTo:
+              - public.json
+            UTTypeTagSpecification:
+              public.filename-extension:
+                - hexwords
+              public.mime-type:
+                - application/vnd.anomaly.hex-words+json
+        NSMicrophoneUsageDescription: Hex turns what you say into text on this iPhone. Audio never leaves it and is deleted once it's transcribed.
+        NSSpeechRecognitionUsageDescription: Hex uses Apple's on-device speech recognition to turn what you say into text. Nothing you say is sent to a server.
+        NSSupportsLiveActivities: true
         ITSAppUsesNonExemptEncryption: false
         UIBackgroundModes:
           - audio
@@ -61,8 +93,11 @@ targets:
         CODE_SIGN_ENTITLEMENTS: HEXMobile/HEXMobile.entitlements
         CURRENT_PROJECT_VERSION: 1
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: 0.1.0
-        PRODUCT_BUNDLE_IDENTIFIER: com.kitlangton.hex.mobile
+        MARKETING_VERSION: 9.0.0
+        TARGETED_DEVICE_FAMILY: "1"
+        OTHER_LDFLAGS: $(inherited) -weak_framework FoundationModels
+        OTHER_SWIFT_FLAGS: $(inherited) -Xfrontend -disable-autolink-framework -Xfrontend FoundationModels
+        PRODUCT_BUNDLE_IDENTIFIER: anomaly.hex.mobile
         PRODUCT_NAME: HEX
     scheme:
       gatherCoverageData: false
@@ -74,17 +109,25 @@ targets:
     sources:
       - HEXKeyboard
       - HEXShared
+      # The app's String Catalog, so the keyboard's words (the Hex key menu first) follow
+      # the iPhone's language where Hex is translated.
+      - HEXMobile/Localizable.xcstrings
+    dependencies:
+      # Dictation › Speech model in keyboard: Parakeet in the keyboard (KeyboardParakeet).
+      - package: FluidAudio
     info:
       path: HEXKeyboard/Info.plist
       properties:
-        CFBundleDisplayName: HEX Keyboard
+        CFBundleDisplayName: Hex Keyboard
+        NSMicrophoneUsageDescription: Hex turns what you say into text on this iPhone. Audio never leaves it and is deleted once it's transcribed.
+        NSSpeechRecognitionUsageDescription: Hex uses Apple's on-device speech recognition to turn what you say into text. Nothing you say is sent to a server.
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         NSExtension:
           NSExtensionAttributes:
             IsASCIICapable: true
             PrefersRightToLeft: false
-            PrimaryLanguage: en-US
+            PrimaryLanguage: mul
             RequestsOpenAccess: true
           NSExtensionPointIdentifier: com.apple.keyboard-service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
@@ -92,21 +135,62 @@ targets:
       base:
         APPLICATION_EXTENSION_API_ONLY: YES
         CODE_SIGN_ENTITLEMENTS: HEXKeyboard/HEXKeyboard.entitlements
+        COREML_CODEGEN_LANGUAGE: None
         CODE_SIGN_STYLE: Automatic
         CURRENT_PROJECT_VERSION: 1
         GENERATE_INFOPLIST_FILE: NO
-        MARKETING_VERSION: 0.1.0
-        PRODUCT_BUNDLE_IDENTIFIER: com.kitlangton.hex.mobile.keyboard
+        MARKETING_VERSION: 9.0.0
+        TARGETED_DEVICE_FAMILY: "1"
+        PRODUCT_BUNDLE_IDENTIFIER: anomaly.hex.mobile.keyboard
         PRODUCT_NAME: HEXKeyboard
+        SKIP_INSTALL: YES
+  HEXWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - HEXWidgets
+      - HEXActivity
+      - HEXShared/HexTheme.swift
+    info:
+      path: HEXWidgets/Info.plist
+      properties:
+        CFBundleDisplayName: Hex
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+    settings:
+      base:
+        APPLICATION_EXTENSION_API_ONLY: YES
+        CODE_SIGN_STYLE: Automatic
+        CURRENT_PROJECT_VERSION: 1
+        GENERATE_INFOPLIST_FILE: NO
+        MARKETING_VERSION: 9.0.0
+        TARGETED_DEVICE_FAMILY: "1"
+        PRODUCT_BUNDLE_IDENTIFIER: anomaly.hex.mobile.widgets
+        PRODUCT_NAME: HEXWidgets
         SKIP_INSTALL: YES
   HEXMobileTests:
     type: bundle.unit-test
     platform: iOS
     sources:
       - HEXMobileTests
-      - HEXShared
+      - path: ../tests/fixtures/vocabulary/audio/term-hex-1.wav
+        buildPhase: resources
+      # The Hex words file's shared cases, read in place (HexWordsSharedCasesTests).
+      - path: ../tests/fixtures/hex-words
+        type: folder
+        buildPhase: resources
+      # Cleanup v2 parity fixtures shared with Rust (CleanupV2Tests).
+      - path: ../src/dictation/cleanup/v2/fixtures
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - target: HEXMobile
     settings:
       base:
+        BUNDLE_LOADER: $(TEST_HOST)
         CODE_SIGN_STYLE: Automatic
         GENERATE_INFOPLIST_FILE: YES
-        PRODUCT_BUNDLE_IDENTIFIER: com.kitlangton.hex.mobile.tests
+        PRODUCT_BUNDLE_IDENTIFIER: anomaly.hex.mobile.tests
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/HEX.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/HEX

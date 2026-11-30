@@ -9,6 +9,7 @@ pub mod env;
 pub mod model;
 pub mod opencode;
 pub mod routing;
+pub mod user_dirs;
 pub mod util;
 
 use std::sync::Arc;
@@ -89,14 +90,15 @@ impl Router {
         self.with(|env| env.summary = Some(summary))
     }
 
+    /// The host's way to OpenCode when this machine's registration isn't where it is (Windows:
+    /// a service in WSL). Without one the router reads this machine's registration.
+    pub fn with_opencode(self, opencode: Arc<dyn env::OpenCode>) -> Self {
+        self.with(|env| env.opencode = Some(opencode))
+    }
+
     /// The `/sdk.js` registration for a tab, when the host serves `/sdk.js`.
     pub fn with_pages(self, pages: env::Pages) -> Self {
         self.with(|env| env.pages = Some(pages))
-    }
-
-    /// Where `opencode2` is found when it isn't on `PATH` (a GUI app's `PATH` is launchd's).
-    pub fn with_opencode(self, opencode: env::Opencode) -> Self {
-        self.with(|env| env.opencode = Some(opencode))
     }
 
     /// Whether OpenCode's history and sessions' last lines are read (on by default).

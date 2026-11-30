@@ -1,4 +1,4 @@
-//! Starting a plan on `ScreenCaptureKit`: one stream and one recording output per source.
+//! Starting a plan on `ScreenCaptureKit`: one stream and one movie writer per source.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ use crate::frames::FrameSampler;
 use crate::input::{HostInputDrain, InputLog};
 use crate::manifest::{Permission, TrackKind};
 use crate::plan::{
-    CursorDrawing, Exclusions, Input, Mic, Plan, Rect, Source, SourcePlan, output_size,
+    CursorDrawing, Encoder, Exclusions, Input, Mic, Plan, Rect, Source, SourcePlan, output_size,
 };
 use crate::session::{
     Active, Recording, RecordingEvent, RecordingEvents, SourceRun, SourceStream, Stopper,
@@ -42,6 +42,7 @@ use crate::session::{
 };
 use crate::system_audio::SystemAudioWriter;
 use crate::time::{HostTime, MediaTime};
+use crate::video_writer::{STREAM_COLOR_SPACE, VideoWriter};
 
 /// `ScreenCaptureKit` can need over a second to start a selected Core Audio device. The first
 /// source's recording output is attached only after that, so the MP4's audio and video tracks
@@ -76,6 +77,15 @@ impl Recorder {
         }
         validate_sources(&sources.iter().map(|plan| plan.source).collect::<Vec<_>>())?;
         names.validate(sources.len(), &audio)?;
+        if matches!(audio.mic, Mic::Device { .. })
+            && sources
+                .first()
+                .is_some_and(|plan| plan.encoder == Encoder::Hevc)
+        {
+            return Err(Error::ConfigureRecording(
+                "an HEVC movie holds video only: record the microphone with Mic::External".into(),
+            ));
+        }
         check_dir(&dir, names.all().chain([names.manifest_name()]))?;
         if let Mic::Device { id, .. } = &audio.mic
             && !AudioInputDevice::list()
@@ -142,6 +152,8 @@ impl Recorder {
                         (Mic::Device { id, warmup }, 0) => Some((id.as_str(), *warmup)),
                         _ => None,
                     },
+                    encoder: sources[index].encoder,
+                    quality: sources[index].quality,
                     system_audio: audio.system && index == 0,
                     system_writer: (index == 0).then(|| active.system_audio.clone()).flatten(),
                     collector: Arc::clone(&collectors[index]),
@@ -221,9 +233,13 @@ fn check_dir<'a>(dir: &Path, names: impl Iterator<Item = &'a str>) -> Result<(),
 /// A source resolved against the current shareable content.
 pub(crate) struct Target {
     pub filter: SCContentFilter,
+    /// Human-readable label captured when the source opened, if any.
+    pub label: Option<String>,
     /// Encoded size in pixels.
     pub width: u32,
     pub height: u32,
+    /// Backing pixels per point when the source opened.
+    pub scale: Option<f64>,
     /// The captured area in global top-left points.
     pub rect: Rect,
     /// For a region, the area in its display's own points.
@@ -237,11 +253,11 @@ impl Target {
         exclude: &Exclusions,
     ) -> Result<Self, Error> {
         let source = plan.source;
-        let (filter, rect, source_rect) = match source {
+        let (filter, label, rect, source_rect) = match source {
             Source::Display(id) => {
                 let display = find_display(content, id).ok_or(Error::SourceUnavailable(source))?;
                 let filter = display_filter(content, &display, exclude)?;
-                (filter, rect_of(display.frame()), None)
+                (filter, None, rect_of(display.frame()), None)
             }
             Source::Window(id) => {
                 let window = content
@@ -249,11 +265,12 @@ impl Target {
                     .into_iter()
                     .find(|window| window.window_id() == id)
                     .ok_or(Error::SourceUnavailable(source))?;
+                let label = window_label(&window);
                 let filter = SCContentFilter::create()
                     .with_window(&window)
                     .build()
                     .map_err(|error| Error::ConfigureStream(error.to_string()))?;
-                (filter, rect_of(window.frame()), None)
+                (filter, label, rect_of(window.frame()), None)
             }
             Source::Region { display: id, rect } => {
                 let display = find_display(content, id).ok_or(Error::SourceUnavailable(source))?;
@@ -272,16 +289,23 @@ impl Target {
                     y: frame.y + local.y,
                     ..local
                 };
-                (filter, global, Some(local))
+                (filter, None, global, Some(local))
             }
         };
         let scale = f64::from(filter.point_pixel_scale());
-        let (width, height) = output_size((rect.width, rect.height), scale, plan.long_edge)
-            .ok_or(Error::InvalidDimensions)?;
+        let (width, height) = output_size(
+            (rect.width, rect.height),
+            scale,
+            plan.long_edge,
+            plan.encoder,
+        )
+        .ok_or(Error::InvalidDimensions)?;
         Ok(Self {
             filter,
+            label,
             width,
             height,
+            scale: (scale.is_finite() && scale > 0.0).then_some(scale),
             rect,
             source_rect,
         })
@@ -312,6 +336,22 @@ fn rect_of(frame: CGRect) -> Rect {
         y: frame.origin.y,
         width: frame.size.width,
         height: frame.size.height,
+    }
+}
+
+fn window_label(window: &SCWindow) -> Option<String> {
+    let app = window
+        .owning_application()
+        .map(|app| app.application_name().trim().to_owned())
+        .filter(|name| !name.is_empty());
+    let title = window
+        .title()
+        .map(|title| title.trim().to_owned())
+        .filter(|title| !title.is_empty());
+    match (app, title) {
+        (Some(app), Some(title)) if app != title => Some(format!("{app} — {title}")),
+        (Some(label), _) | (None, Some(label)) => Some(label),
+        (None, None) => None,
     }
 }
 
@@ -361,6 +401,9 @@ struct SourceContext<'a> {
     /// A region's area in global points. It places the cursor, whatever rect its frames report.
     region: Option<Rect>,
     fps: u32,
+    encoder: Encoder,
+    /// [`SourcePlan::quality`].
+    quality: f64,
     cursor: CursorDrawing,
     telemetry: bool,
     /// The device and its warm-up.
@@ -402,16 +445,39 @@ fn start_source(target: &Target, context: SourceContext<'_>) -> Result<SourceRun
             .map_err(configure)?;
     }
 
-    let recording_config = SCRecordingOutputConfiguration::new()
-        .map_err(|error| Error::ConfigureRecording(error.to_string()))?
-        .with_output_url(&context.path)
-        .map_err(|error| Error::ConfigureRecording(error.to_string()))?
-        .with_video_codec(SCRecordingOutputCodec::H264)
-        .with_output_file_type(SCRecordingOutputFileType::MP4);
     let (sender, receiver) = mpsc::channel();
-    let output =
-        SCRecordingOutput::new_with_delegate(&recording_config, recording_callbacks(&sender))
-            .ok_or(Error::CreateRecordingOutput)?;
+    let output = match context.encoder {
+        Encoder::System => {
+            let recording_config = SCRecordingOutputConfiguration::new()
+                .map_err(|error| Error::ConfigureRecording(error.to_string()))?
+                .with_output_url(&context.path)
+                .map_err(|error| Error::ConfigureRecording(error.to_string()))?
+                .with_video_codec(SCRecordingOutputCodec::H264)
+                .with_output_file_type(SCRecordingOutputFileType::MP4);
+            Output::System(
+                SCRecordingOutput::new_with_delegate(
+                    &recording_config,
+                    recording_callbacks(&sender),
+                )
+                .ok_or(Error::CreateRecordingOutput)?,
+            )
+        }
+        Encoder::Hevc => {
+            config = config
+                .with_color_space_name(STREAM_COLOR_SPACE)
+                .map_err(|error| Error::ConfigureStream(error.to_string()))?;
+            Output::Hevc(
+                VideoWriter::create(
+                    &context.path,
+                    (target.width, target.height),
+                    context.fps,
+                    context.quality,
+                    sender.clone(),
+                )
+                .map_err(Error::ConfigureRecording)?,
+            )
+        }
+    };
     let stream_stopping = Arc::clone(&context.stopping);
     let stream_callbacks = StreamCallbacks::new().on_stop(move |error| {
         if stream_stopping.load(Ordering::Acquire) {
@@ -434,11 +500,16 @@ fn start_source(target: &Target, context: SourceContext<'_>) -> Result<SourceRun
     }
 
     let attach = |native: &NativeStream| -> Result<HostTime, Error> {
-        native
-            .stream
-            .add_recording_output(&native.output)
-            .map_err(|error| Error::ConfigureRecording(error.to_string()))?;
+        if let Output::System(output) = &native.output {
+            native
+                .stream
+                .add_recording_output(output)
+                .map_err(|error| Error::ConfigureRecording(error.to_string()))?;
+        }
         let attached = HostTime::now();
+        if let Output::Hevc(writer) = &native.output {
+            writer.attach(attached);
+        }
         context
             .collector
             .lock()
@@ -477,7 +548,7 @@ fn start_source(target: &Target, context: SourceContext<'_>) -> Result<SourceRun
     };
 
     let mut audio_tracks = Vec::new();
-    if context.system_audio {
+    if context.system_audio && context.encoder == Encoder::System {
         audio_tracks.push(TrackKind::SystemAudio);
     }
     if context.microphone.is_some() {
@@ -485,6 +556,7 @@ fn start_source(target: &Target, context: SourceContext<'_>) -> Result<SourceRun
     }
     Ok(SourceRun {
         source: context.source,
+        label: target.label.clone(),
         name: context.name,
         path: context.path,
         stream: Box::new(native),
@@ -493,6 +565,7 @@ fn start_source(target: &Target, context: SourceContext<'_>) -> Result<SourceRun
         attached,
         width: target.width,
         height: target.height,
+        scale: target.scale,
         rect: target.rect,
         audio_tracks,
     })
@@ -517,8 +590,14 @@ fn recording_callbacks(sender: &Sender<RecordingEvent>) -> RecordingCallbacks {
 struct NativeStream {
     source: Source,
     stream: SCStream,
-    output: SCRecordingOutput,
+    output: Output,
     handlers: Vec<(usize, SCStreamOutputType)>,
+}
+
+/// What writes a source's movie.
+enum Output {
+    System(SCRecordingOutput),
+    Hevc(Arc<VideoWriter>),
 }
 
 impl NativeStream {
@@ -530,6 +609,10 @@ impl NativeStream {
         let pointer = context.pointer.clone();
         let frames = context.frames.clone();
         let stopping = Arc::clone(&context.stopping);
+        let writer = match &self.output {
+            Output::Hevc(writer) => Some(Arc::clone(writer)),
+            Output::System(_) => None,
+        };
         let screen = self
             .stream
             .add_output_handler(
@@ -554,6 +637,9 @@ impl NativeStream {
                             screen_rect,
                             point,
                         );
+                    if let Some(writer) = &writer {
+                        writer.append(&sample, info.frame_status, info.display_time);
+                    }
                     if let Some(frames) = &frames
                         && !stopping.load(Ordering::Acquire)
                     {
@@ -579,8 +665,12 @@ impl NativeStream {
 
     /// Unwinds a source that failed to start.
     fn abandon(&mut self, output_attached: bool) {
-        if output_attached {
-            let _ = self.stream.remove_recording_output(&self.output);
+        match &self.output {
+            Output::System(output) if output_attached => {
+                let _ = self.stream.remove_recording_output(output);
+            }
+            Output::System(_) => {}
+            Output::Hevc(writer) => writer.cancel(),
         }
         let _ = self.remove_handlers();
         let _ = self.stream.stop_capture();
@@ -589,9 +679,13 @@ impl NativeStream {
 
 impl SourceStream for NativeStream {
     fn detach_output(&self) -> Result<(), String> {
-        self.stream
-            .remove_recording_output(&self.output)
-            .map_err(|error| error.to_string())
+        match &self.output {
+            Output::System(output) => self
+                .stream
+                .remove_recording_output(output)
+                .map_err(|error| error.to_string()),
+            Output::Hevc(writer) => writer.detach(HostTime::now()),
+        }
     }
 
     fn remove_handlers(&mut self) -> Result<(), String> {
@@ -614,7 +708,11 @@ impl SourceStream for NativeStream {
     }
 
     fn recorded_duration(&self) -> Option<MediaTime> {
-        let duration = self.output.recorded_duration();
+        let output = match &self.output {
+            Output::System(output) => output,
+            Output::Hevc(writer) => return writer.recorded_duration(),
+        };
+        let duration = output.recorded_duration();
         if !duration.is_valid() {
             return None;
         }

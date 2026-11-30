@@ -766,25 +766,59 @@ Object.assign(DRAW, {
       ctx.fillRect(caret.x, caret.y - 10, 1.5, 15)
     }
     if (!c.reply) c.caret = { x: caret.x + 4, y: caret.y - 3 }
-    // bottom row
+    // bottom row: left cluster (+, model, effort) flows from the left, the shortcut hint hangs off the
+    // send button, and whatever does not fit is dropped (the hint first, then the provider prefix)
+    // instead of overlapping.
     const by = cy + ch - 20
+    const sx = w - 34
+    const gap = 10
+    const chevron = (x, color) => {
+      ctx.beginPath()
+      ctx.moveTo(x - 3, by - 1.5)
+      ctx.lineTo(x, by + 1.5)
+      ctx.lineTo(x + 3, by - 1.5)
+      ctx.strokeStyle = color
+      ctx.lineWidth = 1.3
+      ctx.lineCap = "round"
+      ctx.lineJoin = "round"
+      ctx.stroke()
+    }
     ctx.textBaseline = "middle"
+    ctx.textAlign = "left"
     ctx.font = `400 15px ${SANS}`
     ctx.fillStyle = "#8e8e94"
-    ctx.fillText("+", 22, by)
+    ctx.fillText("+", 24, by)
     ctx.font = `500 11px ${SANS}`
-    ctx.fillStyle = "#8e8e94"
-    const model = "Anthropic / Claude Opus 5.5  ⌄"
-    ctx.fillText(model, 40, by)
-    const mw = ctx.measureText(model).width
-    ctx.fillStyle = "#6a6a70"
-    ctx.fillText("High  ⌄", 52 + mw, by)
-    const sx = w - 34
+    const textW = (t) => ctx.measureText(t).width
+    const chevW = 6
+    const hint = "Queue ⌘↵"
     ctx.font = `500 10.5px ${SANS}`
+    const hintW = textW(hint)
+    ctx.font = `500 11px ${SANS}`
+    const effortW = textW("High") + 5 + chevW
+    const leftStart = 42
+    const rightEdge = sx - 12 - 8
+    let showHint = true
+    let model = "Anthropic / Claude Opus 5.5"
+    const fits = () => leftStart + textW(model) + 5 + chevW + gap + effortW <= (showHint ? rightEdge - hintW - gap : rightEdge)
+    if (!fits()) model = "Claude Opus 5.5"
+    if (!fits()) showHint = false
+    if (!fits()) model = ellipsize(ctx, model, Math.max(40, rightEdge - leftStart - 5 - chevW - gap - effortW))
+    ctx.fillStyle = "#8e8e94"
+    ctx.fillText(model, leftStart, by)
+    let x = leftStart + textW(model) + 5
+    chevron(x + chevW / 2, "#8e8e94")
+    x += chevW + gap
     ctx.fillStyle = "#6a6a70"
-    ctx.textAlign = "right"
-    ctx.fillText("Queue ⌘↵", sx - 20, by)
-    ctx.textAlign = "left"
+    ctx.fillText("High", x, by)
+    chevron(x + textW("High") + 5 + chevW / 2, "#6a6a70")
+    if (showHint) {
+      ctx.font = `500 10.5px ${SANS}`
+      ctx.fillStyle = "#6a6a70"
+      ctx.textAlign = "right"
+      ctx.fillText(hint, rightEdge, by)
+      ctx.textAlign = "left"
+    }
     if (c.pulse > 0) {
       ctx.beginPath()
       ctx.arc(sx, by, 13 + 10 * (1 - c.pulse), 0, Math.PI * 2)
@@ -808,8 +842,9 @@ Object.assign(DRAW, {
     ctx.lineTo(sx + 4.5, by - 0.5)
     ctx.stroke()
   },
-  // Tactile ⌥ Option keycap rendered into the atlas so it shatters into real Voronoi chunks.
-  keycap(ctx, _c, w, h) {
+  // Tactile shortcut keycap rendered into the atlas so it shatters into real Voronoi chunks.
+  // `key` is the legend the hero keycap shows: "option", "alt", or "alt + space".
+  keycap(ctx, c, w, h) {
     // 1. Switch well & glowing amber LED underglow
     ctx.save()
     const glow = ctx.createRadialGradient(w * 0.5, h * 0.78, 4, w * 0.5, h * 0.68, w * 0.54)
@@ -863,27 +898,39 @@ Object.assign(DRAW, {
     ctx.lineWidth = 1.1
     ctx.stroke()
 
-    // 4. ⌥ Option glyph at top-right of dish
-    ctx.save()
-    ctx.translate(dX + dW - 12 - 22, dY + 10)
-    ctx.scale(22 / 24, 18 / 18)
-    ctx.strokeStyle = "rgba(248, 249, 252, 0.96)"
-    ctx.lineWidth = 2.25
-    ctx.lineCap = "round"
-    ctx.lineJoin = "round"
-    ctx.shadowColor = "rgba(255, 196, 110, 0.65)"
-    ctx.shadowBlur = 8
-    ctx.stroke(path2d("M2.5 3.5h5.2l6.2 11h7.6M14.2 3.5h7.3"))
-    ctx.restore()
+    const key = c?.key ?? "option"
 
-    // 5. "option" legend at bottom-left of dish
+    // 4. The Mac's ⌥ glyph at top-right of dish; Windows and Linux keys have none.
+    if (key === "option") {
+      ctx.save()
+      ctx.translate(dX + dW - 12 - 22, dY + 10)
+      ctx.scale(22 / 24, 18 / 18)
+      ctx.strokeStyle = "rgba(248, 249, 252, 0.96)"
+      ctx.lineWidth = 2.25
+      ctx.lineCap = "round"
+      ctx.lineJoin = "round"
+      ctx.shadowColor = "rgba(255, 196, 110, 0.65)"
+      ctx.shadowBlur = 8
+      ctx.stroke(path2d("M2.5 3.5h5.2l6.2 11h7.6M14.2 3.5h7.3"))
+      ctx.restore()
+    }
+
+    // 5. The legend at bottom-left of dish; a chord's second key is smaller and dimmer.
     ctx.save()
-    ctx.font = `560 14.5px ${SANS}`
     ctx.fillStyle = "rgba(248, 249, 252, 0.96)"
     ctx.textBaseline = "alphabetic"
     ctx.shadowColor = "rgba(255, 196, 110, 0.55)"
     ctx.shadowBlur = 8
-    ctx.fillText("option", dX + 12, dY + dH - 10)
+    const first = key.split(" ")[0]
+    const chord = key.slice(first.length)
+    ctx.font = `560 14.5px ${SANS}`
+    ctx.fillText(first, dX + 12, dY + dH - 10)
+    if (chord.trim()) {
+      const x = dX + 12 + ctx.measureText(first).width
+      ctx.font = `520 11.5px ${SANS}`
+      ctx.fillStyle = "rgba(248, 249, 252, 0.7)"
+      ctx.fillText(chord, x, dY + dH - 10)
+    }
     ctx.restore()
   },
 })
@@ -942,6 +989,9 @@ export class Cards {
     for (let i = 0; i < COLS * ROWS; i++) if (!this.ocSlots.includes(i)) this.free.push(i)
     this.dirty = []
     this.version = 0
+    // How many times each slot (keyed by its atlas origin) has been drawn, so anything that copies a
+    // slot's pixels can tell when they changed.
+    this.slotVersions = new Map()
     this.counts = {}
     this.serial = 0
     this.inUse = new Set()
@@ -983,12 +1033,13 @@ export class Cards {
     return c
   }
 
-  makeKeycap() {
+  makeKeycap(key = "option") {
     const L = LAYOUT.keycap
     const c = {
       kind: "keycap",
       layout: "keycap",
       item: "__keycap__",
+      key,
       w: L.w,
       h: L.h,
       sw: L.w + PAD * 2,
@@ -1095,5 +1146,11 @@ export class Cards {
     ctx.restore()
     this.dirty.push({ x: card.px, y: card.py, w, h })
     this.version++
+    const key = card.px * SIZE + card.py
+    this.slotVersions.set(key, (this.slotVersions.get(key) ?? 0) + 1)
+  }
+
+  slotVersion(px, py) {
+    return this.slotVersions.get(px * SIZE + py) ?? 0
   }
 }

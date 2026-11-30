@@ -15,15 +15,16 @@ use color_eyre::Result;
 use super::settings::Chord;
 use super::{HostState, ServiceView};
 use crate::app_settings::HotkeyBinding;
-use crate::desktop_i18n::tr;
-use crate::windows_input::{ChordCapture, ChordPoll, WindowsHotkey};
-use crate::windows_rune::RuntimeHandle;
-pub(super) use crate::windows_rune::{Request, ShortcutTarget};
+use crate::desktop::i18n::tr;
+use crate::windows::input::{ChordCapture, ChordPoll, NumpadWatch, WindowsHotkey};
+use crate::windows::rune::RuntimeHandle;
+pub(super) use crate::windows::rune::{Request, ShortcutTarget};
 
 /// The window saves a recorded shortcut; the runtime restarts the listener.
 pub(super) const HOST_SAVES_SHORTCUTS: bool = false;
 pub(super) const RECORDS_KEY_EVENTS: bool = false;
-/// Windows pastes with Ctrl+V everywhere.
+/// Windows' Terminal paste (Ctrl+Shift+V) is a Labs feature, not a row in
+/// General.
 pub(super) const TERMINAL_PASTE: bool = false;
 /// The window offers Quit Hex beside the tray's.
 pub(super) const QUIT_IN_WINDOW: bool = true;
@@ -45,7 +46,7 @@ pub(super) struct Backend {
 
 impl Backend {
     pub(super) fn connect(_: Connect, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let runtime = crate::windows_rune::runtime();
+        let runtime = crate::windows::rune::runtime();
         if let Some(runtime) = &runtime {
             runtime.subscribe(wake.clone());
         }
@@ -74,9 +75,16 @@ impl Backend {
     }
 
     /// Saves `settings.json`, then asks the runtime to reload it.
-    pub(super) fn save(&mut self, settings: &crate::app_settings::AppSettings) -> Result<()> {
-        settings.save()?;
-        self.send(Request::ReloadSettings)
+    pub(super) fn save(
+        &mut self,
+        base: &crate::app_settings::AppSettings,
+        settings: &crate::app_settings::AppSettings,
+    ) -> Result<crate::app_settings::AppSettings> {
+        let saved = base.update(settings)?;
+        if let Err(error) = self.send(Request::ReloadSettings) {
+            tracing::warn!(%error, "settings saved but runtime reload could not be queued");
+        }
+        Ok(saved)
     }
 
     /// Asks the runtime to stop the listener and end the app, as the
@@ -108,6 +116,8 @@ impl Backend {
                 operation_error: published.operation_error.clone(),
                 transcription: published.transcription.clone(),
                 update_status: published.update_status.clone(),
+                update_notes: published.update_notes.clone(),
+                update_blocked: published.update_blocked,
                 editing: false,
             },
             settings: published.settings.clone(),
@@ -134,7 +144,7 @@ struct ChordWatch {
 
 impl ChordWatch {
     fn start(wake: Arc<dyn Fn() + Send + Sync>) -> Result<Self> {
-        crate::windows_input::set_capture_inhibited(true);
+        crate::windows::input::set_capture_inhibited(true);
         let (sender, results) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
@@ -142,13 +152,17 @@ impl ChordWatch {
             .name("hex-chord-capture".into())
             .spawn(move || {
                 let mut capture = ChordCapture::default();
+                let numpad = NumpadWatch::install();
                 // The modifiers last shown while the chord is in progress.
                 let mut shown = capture.held();
                 while !worker_stop.load(Ordering::Relaxed) {
                     std::thread::sleep(CHORD_POLL);
+                    if let Some(numpad) = &numpad {
+                        numpad.pump();
+                    }
                     // Keys typed into another application never rebind a
                     // shortcut.
-                    if !crate::windows_input::app_is_foreground() {
+                    if !crate::windows::input::app_is_foreground() {
                         continue;
                     }
                     let chord = match capture.poll() {
@@ -158,6 +172,10 @@ impl ChordWatch {
                             Chord::Held(HotkeyBinding::from(&shown).modifiers)
                         }
                         ChordPoll::Cancelled => Chord::Cancelled,
+                        ChordPoll::Unsupported => {
+                            shown = capture.held();
+                            Chord::Captured(Err(tr("Unsupported key")))
+                        }
                         ChordPoll::Captured(hotkey) => {
                             // A rejected chord: record the next one from
                             // scratch.
@@ -183,7 +201,7 @@ impl ChordWatch {
                 worker: Some(worker),
             }),
             Err(error) => {
-                crate::windows_input::set_capture_inhibited(false);
+                crate::windows::input::set_capture_inhibited(false);
                 Err(error.into())
             }
         }
@@ -196,12 +214,12 @@ impl Drop for ChordWatch {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        crate::windows_input::set_capture_inhibited(false);
+        crate::windows::input::set_capture_inhibited(false);
     }
 }
 
-/// The keyboard hook cannot tell a single modifier from ordinary typing,
-/// and Paste Last and Voice Action fire on a key press.
+/// A dictation shortcut needs a modifier, a function key, or a mouse button,
+/// and Paste Last fires on a key press.
 pub(super) fn validate_hotkey(
     target: ShortcutTarget,
     binding: &HotkeyBinding,
@@ -209,9 +227,19 @@ pub(super) fn validate_hotkey(
     if target != ShortcutTarget::Dictation && binding.key.is_none() {
         return Err(tr("Add a key"));
     }
+    // Hex takes the cancel key only while a recording runs, so a key alone,
+    // such as Escape, never keeps it from other apps.
+    if target == ShortcutTarget::Cancel {
+        return WindowsHotkey::from(binding)
+            .key
+            .as_deref()
+            .map_or(Ok(0), crate::windows::input::virtual_key)
+            .map(|_| ())
+            .map_err(|_| tr("Unsupported key"));
+    }
     WindowsHotkey::from(binding)
         .validate()
-        .map_err(|_| tr("Use two modifiers or add a key"))
+        .map_err(|_| tr("Add a modifier"))
 }
 
 /// The listener's retained history, shared with the window.
@@ -219,7 +247,7 @@ pub(super) fn history(
     _: &Connect,
     retention: crate::history::HistoryRetention,
 ) -> Option<crate::history::History> {
-    match crate::windows_rune::runtime() {
+    match crate::windows::rune::runtime() {
         Some(runtime) => runtime.history(),
         None => crate::history::History::open_default(retention)
             .inspect_err(|error| tracing::warn!(%error, "could not open retained history"))
@@ -234,10 +262,10 @@ pub(super) fn focused_application_known() -> bool {
 
 /// The current-user Run key is the source of truth, never `settings.json`.
 pub(super) fn launch_at_login() -> Option<Result<bool, String>> {
-    Some(crate::windows_login_item::is_enabled().map_err(|error| format!("{error:#}")))
+    Some(crate::windows::login_item::is_enabled().map_err(|error| format!("{error:#}")))
 }
 
 pub(super) fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
-    crate::windows_login_item::set_enabled(enabled).map_err(|error| format!("{error:#}"))?;
-    crate::windows_login_item::is_enabled().map_err(|error| format!("{error:#}"))
+    crate::windows::login_item::set_enabled(enabled).map_err(|error| format!("{error:#}"))?;
+    crate::windows::login_item::is_enabled().map_err(|error| format!("{error:#}"))
 }

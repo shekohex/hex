@@ -132,11 +132,44 @@ shutdown if native work must stop. Effect's low-level `client.models.prepare()`
 remains a progress `Stream`. `Hex.layer(options)` still supplies the low-level
 `Hex.Service` and owns its helper for the layer scope.
 
+On the running desktop app, `client.transcribe({ ..., process: "global" })`
+also asks for the text after your Global mode's output processing (Labs ›
+Process API transcripts) and returns it as `processed`. An embedded
+`hex-service` installs no processor and answers `processing-unavailable`;
+without `process`, results are raw transcripts as before. `capabilities()`
+reports `outputProcessing` when the host supports it; older hosts omit it.
+
+With Labs › Timestamps in API transcripts on, the same call takes
+`timestamps: "segment" | "word"` and returns the speech model's own times:
+
+```typescript
+const result = await client.transcribe({
+  audio: { data: wav, contentType: "audio/wav" },
+  model: "parakeet_unified_en",
+  timestamps: "word",
+})
+for (const word of result.words ?? []) {
+  console.log(word.text, word.startMs, word.endMs) // ms from the clip's start
+}
+```
+
+`segment` adds `segments`; `word` adds `segments` and `words`. Each is a
+`TimedText`: `text`, `startMs`, `endMs`. `"none"` and an absent option send no
+parameter, so the response is the untimed one. A model that cannot produce the
+level asked for answers `unsupported-timestamps`; the times are never estimated
+or cut down from a coarser level, and the Lab being off answers
+`timestamps-disabled`. An embedded helper reads the lab from saved settings
+once, on its first request, so restart it after turning the lab on; `connect()`
+reads the running app's value live.
+
 Use `models.list()` to discover available models rather than treating the exported
 `MODEL_IDS` as an availability list. `apple_speech` remains in the public type but
 is currently unavailable in the native catalog. The optional `language` argument
 to `models.list()` affects readiness metadata, not language filtering; inspect
-each model's `languages` and `supportsLanguageDetection` fields.
+each model's `languages` and `supportsLanguageDetection` fields. `source` says
+where the file comes from: `download`, `hex`, `imported`, or
+`found: owner/name@abcdef1` for a model another app downloaded to the Hugging Face
+cache, which Hex uses where it is.
 
 ## Connect to HEX Desktop
 
@@ -158,10 +191,20 @@ void (async () => {
 const { transcript, durationMs } = await recording.finish()
 ```
 
+`connect()` finds the running Hex on macOS, Linux, and Windows. Desktop capture
+(`hex.dictation`) works on all three while Hex is listening, with the
+microphone the user chose in Hex. A recording never ends the user's shortcut
+dictation: starting one while the shortcut records is refused with
+`dictation-busy`, and the
+shortcut does nothing while yours records. Outside macOS there is no
+packaged helper yet; pass `command: ["hex", "service", "--embedded"]` to
+`create()` to run an installed Hex as the direct child.
+
 Call `recording.cancel()` to discard; Escape doesn't cancel a recording, so the
-key stays with your app. If the microphone fails mid-recording, `finish()` still
-transcribes the audio captured before the failure, or rejects with remote code
-`microphone-lost` when there was none. Subscribing to `recording.audio` enables a
+key stays with your app. If the microphone fails mid-recording, `finish()` on
+macOS still transcribes the audio captured before the failure, or rejects with
+remote code `microphone-lost` when there was none; on Linux and Windows it
+always rejects with `microphone-lost`. Subscribing to `recording.audio` enables a
 bounded best-effort mono Float32 PCM tap at `recording.sampleRate`. Desktop capture
 returns raw text and never pastes. `capabilities().serviceCapture` distinguishes
 desktop capture from the transcription-only helper. The recording handle renews

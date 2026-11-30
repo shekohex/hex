@@ -8,8 +8,17 @@ fn runtime(scene: &str) -> Runtime<Ui> {
     if scene == "portal" {
         state.platform.caps = platform::Capabilities::LINUX;
     }
+    // Only Labs' Models group open, so the lab's card stays inside the
+    // window however many labs this OS lists above it.
+    for group in crate::labs::Group::ALL {
+        state
+            .settings
+            .labs
+            .groups
+            .insert(group.id().to_string(), group == crate::labs::Group::Models);
+    }
     let text = TextSystem::new(rune_theme_opencode::FONTS, rune_theme_opencode::FAMILIES);
-    let mut rt = Runtime::with_text(
+    let mut rt = crate::rune_ui::offscreen::runtime(
         state,
         view,
         (980.0, 1720.0),
@@ -33,33 +42,46 @@ fn tap(rt: &mut Runtime<Ui>, key: &str) {
 }
 
 #[test]
-fn keyboard_model_switching_is_a_macos_only_saved_opt_in() {
+fn keyboard_model_switching_is_a_labs_toggle_wherever_layouts_are_observable() {
     let mut rt = runtime("mac-settings");
     assert!(!rt.state.settings.keyboard_model_switching.enabled);
-    tap(&mut rt, "keyboard-model-switching");
+    assert!(
+        rt.find("keyboard-model-switching").is_none(),
+        "no General row"
+    );
+    tap(&mut rt, "nav-labs");
+    tap(&mut rt, "lab-keyboard-model-switching");
     assert!(rt.state.settings.keyboard_model_switching.enabled);
     assert_eq!(rt.state.saved, 1);
-    tap(&mut rt, "keyboard-model-switching");
+    tap(&mut rt, "lab-keyboard-model-switching");
     assert!(!rt.state.settings.keyboard_model_switching.enabled);
-    for scene in ["portal", "windows-settings"] {
-        let rt = runtime(scene);
-        assert!(rt.find("keyboard-model-switching").is_none());
-    }
+    let mut rt = runtime("windows-settings");
+    tap(&mut rt, "nav-labs");
+    assert!(rt.find("lab-keyboard-model-switching").is_some());
+    // Wayland (the portal scene) has no layout protocol.
+    let mut rt = runtime("portal");
+    rt.state.platform.caps.keyboard_model_switching = false;
+    tap(&mut rt, "nav-labs");
+    assert!(rt.find("lab-keyboard-model-switching").is_none());
 }
 
 #[test]
 fn keyboard_model_switching_maps_enabled_sources_to_an_installed_model_and_language() {
     use crate::app_settings::KeyboardModelChoice;
     let mut rt = runtime("mac-settings");
-    rt.state.platform.input_sources = vec![crate::keyboard_model_switching::InputSource {
-        id: "com.apple.keylayout.Spanish".into(),
-        name: "Spanish".into(),
-        languages: vec!["es".into()],
-    }];
+    rt.state.platform.input_sources = vec![
+        crate::transcription::keyboard_model_switching::InputSource {
+            id: "com.apple.keylayout.Spanish".into(),
+            name: "Spanish".into(),
+            languages: vec!["es".into()],
+        },
+    ];
     rt.state.picker.installed = Some(vec![TranscriptionModelId::ParakeetV3]);
+    rt.state.advanced = vec![Pane::General];
+    rt.state.settings.keyboard_model_switching.enabled = true;
     rt.invalidate();
+    rt.settle_all();
     rt.frame(0.0);
-    tap(&mut rt, "keyboard-model-switching");
     assert!(rt.find("input-source-language0").is_none());
     tap(&mut rt, "input-source-model0-trigger");
     tap(&mut rt, "input-source-model0-item1");
@@ -79,11 +101,14 @@ fn keyboard_model_switching_maps_enabled_sources_to_an_installed_model_and_langu
             language: "es".into(),
         })
     );
-    let german = crate::transcription_models::definition(TranscriptionModelId::ParakeetV3)
-        .language_choices()
-        .iter()
-        .position(|code| *code == "de")
-        .unwrap();
+    // The language menu sorts by name, so German's index comes from there.
+    let german = crate::transcription::models::menu_order(
+        &crate::transcription::models::definition(TranscriptionModelId::ParakeetV3)
+            .language_choices(),
+    )
+    .iter()
+    .position(|code| *code == "de")
+    .unwrap();
     tap(&mut rt, "input-source-language0-trigger");
     tap(&mut rt, &format!("input-source-language0-item{german}"));
     assert_eq!(mapping(&rt).unwrap().language, "de");

@@ -6,8 +6,8 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 
 use crate::cloud::{ConnectionSettings, GenerationProtocol, GenerationSettings, Thinking};
-use crate::linux_context::{CaptureContext, ContextSettings, ScreenContextMode};
-use crate::text_replacements::ReplacementSet;
+use crate::dictation::text_replacements::ReplacementSet;
+use crate::linux::provider_context::{CaptureContext, ContextSettings, ScreenContextMode};
 
 pub const PROGRAMMING_CLEANUP_PROMPT: &str = r#"Clean up the <TRANSCRIPT> text from a programming session. Your primary goal is to ensure the output is a clean, technically accurate, and readable version of the user's speech, while strictly preserving their original intent, and message.
 
@@ -30,7 +30,7 @@ Primary Rules:
 
 After cleaning <TRANSCRIPT>, return only the cleaned version without any additional text, explanations, or tags. The output should be ready for direct use without further editing."#;
 
-pub use crate::text_replacements::TextReplacement;
+pub use crate::dictation::text_replacements::TextReplacement;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -152,7 +152,7 @@ impl PipelineSettings {
         transcript: &str,
         context: &CaptureContext,
         cancelled: &AtomicBool,
-    ) -> (String, Option<crate::events::DictationProcessing>) {
+    ) -> (String, Option<crate::desktop::events::DictationProcessing>) {
         let mode = self.select(context.application.as_deref());
         let corrected = ReplacementSet::new(&mode.replacements).replace(transcript);
         if !mode.enabled {
@@ -174,12 +174,13 @@ impl PipelineSettings {
         );
         let result = if mode.backend == CleanupBackend::OpenCode {
             opencode_model(&mode.model).and_then(|model| {
-                crate::dictation_processor::generate_cancellable(
+                crate::dictation::processor::generate_cancellable(
                     &format!("{instructions}\n\n{input}"),
                     model.as_ref(),
                     Duration::from_secs(mode.deadline_seconds),
                     cancelled,
                 )
+                .map(|generated| generated.text)
             })
         } else {
             crate::cloud::generate(
@@ -211,8 +212,9 @@ impl PipelineSettings {
         };
         (
             text,
-            Some(crate::events::DictationProcessing {
+            Some(crate::desktop::events::DictationProcessing {
                 profile: mode.name.clone(),
+                model: (!mode.model.is_empty()).then(|| mode.model.clone()),
                 latency_ms: started.elapsed().as_millis() as u64,
                 fallback,
             }),
@@ -245,7 +247,7 @@ impl PipelineMode {
     }
 }
 
-fn opencode_model(model: &str) -> Result<Option<crate::dictation_processor::Model>> {
+fn opencode_model(model: &str) -> Result<Option<crate::dictation::processor::Model>> {
     if model.trim().is_empty() {
         return Ok(None);
     }
@@ -255,7 +257,7 @@ fn opencode_model(model: &str) -> Result<Option<crate::dictation_processor::Mode
     if provider.is_empty() || id.is_empty() || model.len() > 256 || model.contains(['\r', '\n']) {
         bail!("OpenCode model must use provider/model format");
     }
-    Ok(Some(crate::dictation_processor::Model {
+    Ok(Some(crate::dictation::processor::Model {
         provider: provider.into(),
         id: id.into(),
         variant: None,

@@ -25,7 +25,7 @@ jobs:
       short: ${{ steps.resolve.outputs.short }}
       version: ${{ steps.resolve.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       - id: resolve
@@ -60,23 +60,25 @@ jobs:
   macos:
     name: macOS arm64
     needs: resolve
-    runs-on: macos-26
+    runs-on: blacksmith-6vcpu-macos-26
     timeout-minutes: 90
     env:
       HEX_TEST_BUILD: "1"
       HEX_VERSION: ${{ needs.resolve.outputs.version }}
-      DMG: Hex-Test-${{ needs.resolve.outputs.short }}-arm64.dmg
+      DMG: hex-test-${{ needs.resolve.outputs.short }}-arm64.dmg
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: test-build
           cache-on-failure: true
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
       - name: Install the Metal toolchain
         run: xcrun --sdk macosx metal --version || xcodebuild -downloadComponent MetalToolchain
       - name: Build Hex Test.app
@@ -88,8 +90,16 @@ jobs:
           mkdir -p dist/staging
           /usr/bin/ditto "$bundle" "dist/staging/$(basename "$bundle")"
           ln -s /Applications dist/staging/Applications
-          hdiutil create -quiet -fs APFS -format ULFO -volname "Hex Test" -srcfolder dist/staging "dist/$DMG"
-      - uses: actions/upload-artifact@v7
+          # hdiutil on the hosted runners intermittently fails (Resource busy)
+          # after the launch check, so it gets a few tries, with its error shown.
+          for attempt in 1 2 3 4 5; do
+            hdiutil create -fs APFS -format ULFO -volname "Hex Test" -srcfolder dist/staging "dist/$DMG" && break
+            [ "$attempt" -lt 5 ] || exit 1
+            echo "hdiutil create failed (attempt $attempt); retrying" >&2
+            rm -f "dist/$DMG"
+            sleep 10
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: hex-test-${{ needs.resolve.outputs.short }}-macos-arm64
           path: dist/${{ env.DMG }}
@@ -125,6 +135,6 @@ jobs:
           Unsigned builds for testing; they never update themselves. Sign in to GitHub to download. Kept 14 days. Full instructions: [docs/test-builds.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/dev/docs/test-builds.md).
 
           - **macOS (Apple silicon):** $(link macos-arm64). Quit Hex, open the DMG, drag **Hex Test** to Applications, run \`xattr -dr com.apple.quarantine "/Applications/Hex Test.app"\`, then open it and grant the permissions again.
-          - **Windows:** installers $(link windows-installers); bare executables x64 $(link windows-x86_64), ARM64 $(link windows-aarch64). Quit Hex from the tray, run \`Hex-Setup-$VERSION-windows-<x64|arm64>.exe\`, and choose More info, Run anyway at the SmartScreen warning. The bare \`Hex-*.exe\` also runs without installing.
+          - **Windows:** installers $(link windows-installers); bare executables x64 $(link windows-x86_64), ARM64 $(link windows-aarch64). Quit Hex from the tray, run \`hex-setup-$VERSION-windows-<x64|arm64>.exe\`, and choose More info, Run anyway at the SmartScreen warning. The bare \`hex-*.exe\` also runs without installing.
           - **Linux:** x86_64 $(link linux-x86_64), ARM64 $(link linux-aarch64), each the bare executable plus a .deb and .rpm. Run \`hex quit\`, \`chmod +x hex-*-linux-<x64|arm64>\`, start it with \`./hex-*-linux-<x64|arm64> service\`, and open the window with \`./hex-*-linux-<x64|arm64>\` in another terminal.
           EOF

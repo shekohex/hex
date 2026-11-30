@@ -14,8 +14,10 @@ https://anoma.ly/release/hex/              the service (its dev stage, dev.anoma
       ├─ macos-arm64          Hex.zip         ditto zip, root Hex.app (updater)
       ├─ macos-arm64-dmg      Hex.dmg         notarized DMG (download page)
       ├─ windows-x64          hex.exe         bare executable (updater)
+      ├─ windows-x64-cli      hex.com         console entry point beside hex.exe (updater)
       ├─ windows-x64-setup    HexSetup.exe    Inno Setup installer (download page)
       ├─ windows-arm64        hex.exe
+      ├─ windows-arm64-cli    hex.com
       ├─ windows-arm64-setup  HexSetup.exe
       ├─ linux-x64            hex             bare executable (updater, installer, AUR)
       ├─ linux-x64-deb        hex.deb         Debian/Ubuntu package (package manager updates it)
@@ -29,7 +31,7 @@ Published names carry no version or target: each file lives at
 `/release/hex/files/<sha256>/<name>`, which tells them apart, and the service
 serves it with `Content-Disposition: attachment; filename="<name>"`, so a
 download is saved as `hex`, `Hex.dmg`, and so on. The builds and the GitHub
-release mirror keep versioned names (`Hex-<v>-macos-arm64.dmg`, …), which
+release mirror keep versioned names (`hex-<v>-macos-arm64.dmg`, …), which
 must be unique there; `.github/release/release-service.sh` maps them.
 (`HexSetup.exe`, not `Hex Setup.exe`: the service's file names allow no
 spaces.)
@@ -39,8 +41,9 @@ spaces.)
   registered for later use.
 - Every executable and archive is signed before upload (Developer ID +
   notarization on macOS, Authenticode on Windows); the service stores bytes and
-  their size and SHA-256, and manifests are not signed. Linux relies on HTTPS
-  and the manifest's SHA-256.
+  their size and SHA-256, and manifests are not signed. Linux executables
+  carry an ed25519 signature over their SHA-256 as the `linux-<arch>-sig`
+  target (`hex.sig`), which the updater and installer require.
 - Versions are `X.Y.Z` on stable. The service refuses an equal or lower
   version unless the current one is revoked.
 
@@ -77,10 +80,10 @@ origin.
 
 ## Old clients (2.3.1 and earlier)
 
-`https://anoma.ly/hex/files/{linux-update.json,windows-update.json,appcast.xml}`
-stay frozen at 2.3.1 in the `hex-production-files` bucket. At the first
-release on the service, the appcast gains one informational item pointing at
-https://anoma.ly/hex (see `docs/releasing.md`).
+`https://anoma.ly/hex/files/{linux-update.json,windows-update.json}` stay
+frozen at 2.3.1 in the `hex-production-files` bucket. `appcast.xml` is
+`packaging/macos/legacy-appcast.xml`, served by the site build: one
+informational item pointing at https://anoma.ly/hex (see `docs/releasing.md`).
 
 ## Client
 

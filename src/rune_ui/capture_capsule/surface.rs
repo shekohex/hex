@@ -13,9 +13,11 @@ use std::cell::RefCell;
 
 use rune::{Spring, TextStyle};
 
-use super::flow::{Done, Lead, Mode, Pres};
-use super::notch;
-use super::tuning::{self, CapsuleFlow, TopLine};
+use super::flow::{Done, Lead, Mode, Pen, Pres};
+use super::tuning;
+use crate::desktop::i18n::tr;
+use crate::rune_hud::spring::REDUCED_FADE;
+use crate::rune_ui::controls::{CAPSULE, Paint};
 
 /// The overlay's panel: wide enough for the open list, and tall enough for
 /// it and the shadow under it.
@@ -24,8 +26,8 @@ pub(crate) const PANEL_H: f32 = 424.0;
 /// Panel points the capsule is centred on, and its top.
 pub(crate) const CX: f32 = PANEL_W * 0.5;
 pub(crate) const TOP: f32 = 22.0;
-pub(crate) const ISLAND_H: f32 = 40.0;
-pub(crate) const ISLAND_INSET: f32 = 4.0;
+pub(crate) const ISLAND_H: f32 = CAPSULE.island_h;
+pub(crate) const ISLAND_INSET: f32 = CAPSULE.chip_inset;
 pub(crate) const CHIP_H: f32 = ISLAND_H - 2.0 * ISLAND_INSET;
 /// The red dot's ink spans 12…20 of the lead's 32 pt square; the timer
 /// starts 8 pt after it.
@@ -35,11 +37,16 @@ const PROCESSING_TRAIL: f32 = 8.5;
 /// The check's ink spans 12…20, as the dot's does; its label starts where
 /// the timer does.
 pub(crate) const DONE_TEXT_X: f32 = LEAD_TEXT_X;
-/// The capture's first frame in the check's place: a 28 × 20 card 8 pt in
-/// from the capsule's curve, its label 8 pt after it.
-pub(crate) const THUMB_X: f32 = 8.0;
+/// The capture's first frame in the check's place: a 28 × 20 card nested
+/// in the capsule's left corners, its label 8 pt after it. Centred in the
+/// row it clears the top and bottom walls by the shell's radius less its
+/// own (10 pt), so it sits as far from the left wall and its corners turn
+/// about the shell's centres. The list's 16 pt margin is for words, not
+/// for this.
 pub(crate) const THUMB_W: f32 = 28.0;
 pub(crate) const THUMB_H: f32 = 20.0;
+pub(crate) const THUMB_RADIUS: f32 = SHELL_RADIUS - ISLAND_INSET - (CHIP_H - THUMB_H) * 0.5;
+pub(crate) const THUMB_X: f32 = SHELL_RADIUS - THUMB_RADIUS - ISLAND_INSET;
 
 /// Where the finished capsule's label starts after its lead.
 pub(crate) fn done_text_x(lead: Lead) -> f32 {
@@ -50,77 +57,76 @@ pub(crate) fn done_text_x(lead: Lead) -> f32 {
 }
 const CHIP_GAP: f32 = 2.0;
 const GROUP_GAP: f32 = 6.0;
+/// The finished line's buttons (Paste, Search, Inspect, ✕) draw 2 pt
+/// inside their chips: 28 pt boxes 6 pt apart and 6 pt in from the walls.
+pub(crate) const BUTTON_INSET: f32 = 2.0;
+/// From the finished line's words to Paste's fill.
+const PASTE_LEAD: f32 = 16.0;
 /// How far ✕ tucks into the action before it.
-const CLOSE_HUG: f32 = 6.0;
+pub(crate) const CLOSE_HUG: f32 = 6.0;
 pub(crate) const CHIP_PX: f32 = 12.0;
 /// After the lead's text, equal to the dot's 12 pt inset.
 const LEAD_TRAIL: f32 = 12.0;
-/// A mode chip: its icon, the gap after it, and the padding either side.
+/// The microphone's level after the timer: three 2 pt bars 2 pt apart, 6 pt
+/// after the digits.
+pub(crate) const LEVEL_GAP: f32 = 6.0;
+pub(crate) const LEVEL_W: f32 = 10.0;
+/// A mode chip: its icon, the gap after it, and the padding inside its
+/// 28 pt box. The icon's ink sits inside its square, so its side is trimmed
+/// to 8 pt and reads as the 10 pt after the word.
 pub(crate) const SEG_ICON: f32 = 14.0;
 pub(crate) const SEG_ICON_GAP: f32 = 5.0;
-const SEG_PX: f32 = 10.0;
+pub(crate) const SEG_PL: f32 = 8.0;
+pub(crate) const SEG_PR: f32 = 10.0;
 /// Between a chip's label and its shortcut.
 pub(crate) const HINT_GAP: f32 = 6.0;
+/// The split destination chip's leading icon and trailing `⌄` half.
+pub(crate) const SEND_ICON: f32 = 14.0;
+/// Inside the send button: 8 pt before the arrow (its ink starts 2.5 pt
+/// inside its square, so it reads as 10.5), 4 pt to the name, and 10 pt
+/// after the name, so the arrow and the name sit evenly between its ends.
+pub(crate) const SEND_PL: f32 = 8.0;
+pub(crate) const SEND_ICON_GAP: f32 = 4.0;
+pub(crate) const SEND_PR: f32 = 10.0;
+pub(crate) const CHEVRON_W: f32 = CHIP_H - 2.0 * BUTTON_INSET;
+/// Between the split chip's send button and its ⌄ button: two buttons side
+/// by side, never one fill with a rule inside it.
+pub(crate) const SPLIT_GAP: f32 = 4.0;
 
 /// The open capsule is as wide as the list under it; its field takes what
 /// the rest leaves.
-pub(crate) const LIST_W: f32 = 420.0;
-const FIELD_MIN: f32 = 120.0;
+pub(crate) const LIST_W: f32 = 360.0;
 pub(crate) const LIST_Y: f32 = TOP + ISLAND_H + 6.0;
-pub(crate) const LIST_PAD: f32 = 6.0;
+pub(crate) const LIST_PAD: f32 = CAPSULE.row_inset;
 pub(crate) const HEADER_H: f32 = 24.0;
-pub(crate) const ROW_H: f32 = 30.0;
+/// A list row, and the search field over them: the capsules' 32 pt action row.
+pub(crate) const ROW_H: f32 = CAPSULE.row_h;
 
-/// The cursor's and the notch's card: at least this wide, a row per
-/// guess under its top line.
-pub(crate) const CARD_W: f32 = 280.0;
-pub(crate) const PICK_H: f32 = 32.0;
-/// The card's hint line under its guesses.
-pub(crate) const CARD_HINTS_H: f32 = 28.0;
 /// The capsule is a rounded rect, its corners the list's, so the two
 /// match and the square thumbnail sits in a corner that follows it.
-pub(crate) const SHELL_RADIUS: f32 = 14.0;
+pub(crate) const SHELL_RADIUS: f32 = CAPSULE.radius;
 /// A chip's corners, concentric with the shell's.
-pub(crate) const CHIP_RADIUS: f32 = SHELL_RADIUS - ISLAND_INSET;
+pub(crate) const CHIP_RADIUS: f32 = CAPSULE.inner(CAPSULE.chip_inset);
 /// The walls' corners never round more than the one-line capsule's, so
 /// the line grows into a card without its corners changing.
 pub(crate) fn corner(h: f32) -> f32 {
     (h * 0.5).min(SHELL_RADIUS)
 }
-/// Where the cursor's card rests in the panel, its top-left: the app moves
-/// the panel so the pointer sits just above and left of it.
-pub(crate) const CURSOR_X: f32 = 196.0;
-pub(crate) const CURSOR_Y: f32 = 132.0;
-/// The pointer's tip, up and left of the card's corner.
-pub(crate) const POINTER_OFFSET: [f32; 2] = [12.0, 16.0];
-/// The menu-bar flow folds the capsule toward the panel's top right, the
-/// way Hex's menu-bar item lies.
-pub(crate) const MENU_FOLD: [f32; 4] = [PANEL_W - 72.0, 2.0, 30.0, 14.0];
-
-/// Where the capsule rests in the panel.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Anchor {
-    /// Under the menu bar, centred: every flow but the two below.
-    #[default]
-    Top,
-    /// Hanging from the notch's bottom edge (the panel's top), grown out
-    /// of the notch.
-    Notch,
-    /// The cursor's card, at [`CURSOR_X`], [`CURSOR_Y`].
-    Cursor,
+/// The kit's type, the same in either appearance: its labels in
+/// `ui_medium`, its notes and hints in `small_medium`.
+pub(crate) fn medium() -> TextStyle {
+    rune_theme_opencode::kit(false).ty.ui_medium
 }
-
-pub(crate) const MEDIUM: TextStyle = TextStyle::new(13.0, 530.0);
-pub(crate) const STRONG: TextStyle = TextStyle::new(13.0, 600.0);
+pub(crate) fn small() -> TextStyle {
+    rune_theme_opencode::kit(false).ty.small_medium
+}
+/// "Processing…" in the interface's language.
+pub(crate) fn processing() -> &'static str {
+    tr("Processing…")
+}
 /// Tabular digits, so a new second never changes the timer's width.
-pub(crate) const TIMER: TextStyle = STRONG.features("'tnum' 1");
-pub(crate) const SMALL: TextStyle = TextStyle::new(11.5, 530.0);
-pub(crate) const PROCESSING: &str = "Processing…";
-
-/// The Ask chip's keys: the send-to list's shortcut
-/// (`capture.list_hotkey`); none while it has none.
-pub(crate) fn ask_keys() -> Vec<String> {
-    crate::app_settings::list_keycaps()
+pub(crate) fn clock_style() -> TextStyle {
+    Paint::new(false, 1.0).clock()
 }
 
 /// A shortcut as the capsule says it: one quiet word, "⌥⇧V". Symbols run
@@ -138,17 +144,9 @@ pub(crate) fn chord<S: AsRef<str>>(keys: &[S]) -> String {
     out
 }
 
-/// The finished capsule's label: quieter in [`TopLine::Quiet`].
+/// The finished capsule's label. Both appearances share its metrics.
 pub(crate) fn done_style() -> TextStyle {
-    match tuning::get().top_line {
-        TopLine::Quiet => MEDIUM,
-        TopLine::Icons => STRONG,
-    }
-}
-
-/// [`TopLine::Icons`] says nothing for a plain copy: the check is enough.
-pub(crate) fn bare(done: &Done) -> bool {
-    tuning::get().top_line == TopLine::Icons && done.text.is_empty() && done.why.is_none()
+    medium()
 }
 
 /// The capsule unfolds from this fraction of its height, anchored on its
@@ -180,10 +178,16 @@ pub(crate) fn ellipsize(text: &str, style: TextStyle, max: f32) -> String {
 }
 
 /// The Undo chip's label; the seconds left show in the ring.
-pub(crate) const UNDO_LABEL: &str = "Undo";
+pub(crate) fn undo_label() -> &'static str {
+    tr("Undo")
+}
 /// The recording's ✕ asks before it discards.
-pub(crate) const KEEP_LABEL: &str = "Keep recording";
-pub(crate) const DISCARD_LABEL: &str = "Discard";
+pub(crate) fn keep_label() -> &'static str {
+    tr("Keep recording")
+}
+pub(crate) fn discard_label() -> &'static str {
+    tr("Discard")
+}
 
 /// Something the capsule shows, or a click on a row of its list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -206,21 +210,37 @@ pub(crate) enum Id {
     Why,
     /// The Undo chip, while a send can be taken back.
     Undo,
+    /// The unified split destination chip (`[→ ACME ⌄]` or `[⏱ ACME ⌄]`).
+    Split,
+    /// Left half of the split chip: sends immediately to the top suggestion.
+    QuickSend,
+    /// Right `⌄` half of the split chip: opens the Send-to list.
+    More,
+    /// Post-send `Always…` button beside Undo.
+    Always,
+    /// Options inside the inline `Always…` configurator popover.
+    AlwaysScopeNarrow,
+    AlwaysScopeWide,
+    AlwaysToSession,
+    AlwaysToProject,
+    AlwaysSave,
+    /// Opens Hex's Settings window directly to `Modal::RoutingRules`.
+    OpenRules,
     /// Pastes the capture.
     Paste,
-    /// The send-to list's chip (⌥⇧V).
+    /// The Send to… chip.
     Ask,
+    Search,
     Inspect,
     /// The open capsule's field.
     Field,
     Row(usize),
-    /// A guess in the capsule itself: a chip in the menu-bar flow, a row
-    /// in the cursor's and the notch's card.
-    Pick(usize),
-    /// The card's key hint under its guesses ("Send 1–5").
-    CardHints,
-    /// The toast's next guess (⇥).
-    Next,
+    /// The recording's pen, lit while drawing; a click toggles drawing.
+    Pen,
+    /// The recording's source button beside the pen: it opens Area, Window,
+    /// Screen and iPhone on demand, so recording starts at once and a
+    /// different target stays one click away.
+    Source,
 }
 
 impl Id {
@@ -242,15 +262,32 @@ impl Id {
             Id::Done => "done",
             Id::Why => "why",
             Id::Undo => "undo",
+            Id::Split => "split",
+            Id::QuickSend => "quick-send",
+            Id::More => "more",
+            Id::Always => "always",
+            Id::AlwaysScopeNarrow => "always-scope-narrow",
+            Id::AlwaysScopeWide => "always-scope-wide",
+            Id::AlwaysToSession => "always-to-session",
+            Id::AlwaysToProject => "always-to-project",
+            Id::AlwaysSave => "always-save",
+            Id::OpenRules => "open-rules",
             Id::Paste => "paste",
             Id::Ask => "ask",
+            Id::Search => "search",
             Id::Inspect => "inspect",
             Id::Field => "field",
             Id::Row(_) => "row",
-            Id::Pick(_) => "pick",
-            Id::CardHints => "card-hints",
-            Id::Next => "next",
+            Id::Pen => "pen",
+            Id::Source => "source",
         }
+    }
+
+    /// Whether a lit chip of this kind wears the sliding highlight: the mode
+    /// chips, whose selection travels. Every other lit button fills its own
+    /// box, and a queued split chip is two buttons, never one fill.
+    const fn lights(self) -> bool {
+        matches!(self, Id::Mode(_))
     }
 
     const fn group(self) -> u8 {
@@ -265,20 +302,41 @@ impl Id {
     /// The space between `self` and the item after it. The finished
     /// capsule's label stands clear of its actions, and the actions and ✕
     /// sit together as one cluster, so Undo never floats between them.
-    fn gap_before(self, next: Id) -> f32 {
+    /// `self_active` / `next_active` distinguish a filled pill `Id::Ask`
+    /// (Allow, Restart Hex, Try again) from plain text asks.
+    fn gap_before(self, self_active: bool, next: Id, next_active: bool) -> f32 {
+        let next_button = matches!(next, Id::Paste | Id::Undo | Id::Split | Id::Always)
+            || (next == Id::Ask && next_active);
+        let self_button = matches!(self, Id::Paste | Id::Undo | Id::Split | Id::Always)
+            || (self == Id::Ask && self_active);
         match (self, next) {
             (Id::Done, Id::Why) => CHIP_GAP,
             // The field's well starts the label's trail after it: 12 pt,
             // as the lead's inset is.
             (Id::Done | Id::Why, Id::Field) => 0.0,
+            // Button fills (Paste, Undo, Allow, Restart Hex, Try again)
+            // start 16 pt after the words, as far as the lead sits from the
+            // wall and ✕ from the other: the words' trail, this, and the
+            // box's 2 pt inset in its chip.
+            (Id::Done, _) if next_button => PASTE_LEAD - LEAD_TRAIL - BUTTON_INSET,
+            (Id::Why, _) if next_button => PASTE_LEAD - LEAD_TRAIL * 0.5 - BUTTON_INSET,
             // The label's trail and the action's padding already part
             // them.
             (Id::Done | Id::Why, _) => GROUP_GAP,
-            // ✕'s circle has air of its own, so it tucks into a worded
+            // The recording's pen, source, stop and ✕ are one even row: 28 pt
+            // boxes 6 pt apart, with no rule and no wider step between them
+            // (the same-group arm below).
+            // Boxed buttons and icons keep one even step beside ✕.
+            (_, Id::Close) if self_button => CHIP_GAP,
+            (Id::Inspect | Id::Search, Id::Close) => CHIP_GAP,
+            // The picker's line is one row of boxes too: the lit mode,
+            // Record and ✕ stand 6 pt apart, so ✕ sits midway between the
+            // fill before it and the wall.
+            (Id::Mode(_) | Id::Record, Id::Close) | (Id::Mode(_), Id::Record) => CHIP_GAP,
+            // ✕'s circle has air of its own, so it tucks into a plain worded
             // action's right padding; drawn later, it takes the overlap's
-            // presses. Icons beside ✕ keep one even step.
-            (Id::Undo | Id::Ask | Id::Next | Id::Pick(_), Id::Close) => -CLOSE_HUG,
-            (Id::Paste | Id::Inspect, Id::Close) => CHIP_GAP,
+            // presses.
+            (Id::Ask, Id::Close) => -CLOSE_HUG,
             _ if self.group() == next.group() => CHIP_GAP,
             _ => GROUP_GAP,
         }
@@ -290,7 +348,7 @@ impl Id {
             Id::Lead => 0,
             Id::Processing => 1,
             Id::Done => 2,
-            Id::Why => 3,
+            Id::Why | Id::Pen | Id::Source => 3,
             Id::Mode(Mode::Area) => 4,
             Id::Mode(Mode::Window) => 5,
             Id::Mode(Mode::Screen) => 6,
@@ -299,14 +357,22 @@ impl Id {
             Id::Cancel | Id::Keep => 9,
             Id::Finish | Id::Discard => 10,
             Id::Field => 11,
-            Id::Undo => 12,
-            Id::Paste => 13,
-            Id::Inspect => 14,
-            Id::Next => 15,
-            Id::Pick(row) => 16 + row.min(1) as u8,
-            Id::Ask => 18,
+            Id::Always => 12,
+            Id::Undo => 13,
+            Id::Split => 14,
+            Id::Paste => 14,
+            Id::Inspect => 15,
+            Id::QuickSend
+            | Id::More
+            | Id::AlwaysScopeNarrow
+            | Id::AlwaysScopeWide
+            | Id::AlwaysToSession
+            | Id::AlwaysToProject
+            | Id::AlwaysSave
+            | Id::OpenRules => 22,
+            Id::Ask | Id::Search => 18,
             Id::Close => 20,
-            Id::Row(_) | Id::CardHints => 21,
+            Id::Row(_) => 21,
         }
     }
 }
@@ -328,11 +394,34 @@ pub(crate) struct Item {
 }
 
 fn mode_width(mode: Mode) -> f32 {
-    measure(mode.label(), MEDIUM) + 2.0 * SEG_PX + SEG_ICON + SEG_ICON_GAP
+    measure(mode.label(), medium()) + SEG_PL + SEG_PR + SEG_ICON + SEG_ICON_GAP + 2.0 * BUTTON_INSET
 }
 
 fn chip_width(label: f32) -> f32 {
     label + 2.0 * CHIP_PX
+}
+
+#[cfg(test)]
+thread_local! { pub(super) static FIXTURE_SHORTCUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+/// The capture shortcut's keycaps, as Settings draws them.
+pub(crate) fn shortcut_keycaps() -> Vec<String> {
+    #[cfg(test)]
+    if FIXTURE_SHORTCUT.get() {
+        return ["⌥", "⇧", "S"].map(str::to_owned).into();
+    }
+    crate::app_settings::capture_hotkey_keycaps()
+}
+
+/// Width of the left send/queued half inside the split destination chip.
+pub(crate) fn split_send_width(name: &str) -> f32 {
+    SEND_PL + SEND_ICON + SEND_ICON_GAP + measure(name, medium()) + SEND_PR
+}
+
+/// Total chip width of the split destination chip: the send button, a
+/// 4 pt gap and the square ⌄ button.
+pub(crate) fn split_width(name: &str) -> f32 {
+    split_send_width(name) + SPLIT_GAP + CHEVRON_W + 2.0 * BUTTON_INSET
 }
 
 /// A chip's label, then its shortcut in quiet text, or a plain chip
@@ -341,11 +430,11 @@ pub(crate) fn keyed_width(keys: &[&str], label: &str, style: TextStyle) -> f32 {
     if keys.is_empty() {
         return chip_width(measure(label, style));
     }
-    chip_width(measure(label, style) + HINT_GAP + measure(&chord(keys), SMALL))
+    chip_width(measure(label, style) + HINT_GAP + measure(&chord(keys), small()))
 }
 
 pub(crate) fn clock_width(clock: &str) -> f32 {
-    measure(clock, TIMER)
+    measure(clock, clock_style())
 }
 
 /// The widest a row gets: the panel, less room for the shadow.
@@ -355,7 +444,7 @@ const ROW_MAX: f32 = PANEL_W - 32.0;
 fn row_width(raw: &[(Id, String, f32, bool)]) -> f32 {
     let gaps: f32 = raw
         .windows(2)
-        .map(|pair| pair[0].0.gap_before(pair[1].0))
+        .map(|pair| pair[0].0.gap_before(pair[0].3, pair[1].0, pair[1].3))
         .sum();
     raw.iter().map(|r| r.2).sum::<f32>() + gaps + 2.0 * ISLAND_INSET
 }
@@ -378,7 +467,7 @@ fn done_items(done: &Done, raw: &mut Vec<(Id, String, f32, bool)>) {
 
 fn done_row(done: &Done, cap: f32, raw: &mut Vec<(Id, String, f32, bool)>) {
     let text_x = done_text_x(done.lead);
-    if bare(done) || done.text.is_empty() {
+    if done.text.is_empty() {
         // The lead alone, as wide as the dot's.
         raw.push((Id::Done, String::new(), text_x, false));
     } else {
@@ -398,65 +487,87 @@ fn done_row(done: &Done, cap: f32, raw: &mut Vec<(Id, String, f32, bool)>) {
         raw.push((
             Id::Why,
             format!("{why}{NOTE_OF}{text}"),
-            measure(why, SMALL) + LEAD_TRAIL * 0.5,
+            measure(why, small()) + LEAD_TRAIL * 0.5,
             false,
         ));
     }
-    let typing = done
-        .open
-        .as_ref()
-        .is_some_and(|(_, list)| !list.suggesting());
-    if typing {
-        // The search takes the rest of the capsule; its keys are in the
-        // list's footer.
-        raw.push((Id::Field, String::new(), FIELD_MIN, false));
-        return;
-    }
+    // Searching, the capsule keeps its own line (`Copied [→ SEER | ⌄] ✕`):
+    // the search field lives in the list under it.
     // One action at most, the most urgent: take a send back, paste or
     // inspect the capture (two quiet icons), or open the list. Where to
     // send it lives in the list under the capsule, never in chips beside
     // the label.
     let listed = done.open.is_some();
-    if done.cycle {
+    if let Some(lit) = done.always_button {
+        let label = tr("Always…");
         raw.push((
-            Id::Next,
-            String::new(),
-            keyed_width(&["⇥"], "Next", MEDIUM),
-            false,
+            Id::Always,
+            label.into(),
+            keyed_width(&[], label, medium()),
+            lit,
         ));
-    }
-    if tuning::get().flow == CapsuleFlow::MenuBar {
-        for (row, (name, _)) in done.picks.iter().enumerate() {
-            let key = (row + 1).to_string();
-            raw.push((
-                Id::Pick(row),
-                name.clone(),
-                keyed_width(&[&key], name, MEDIUM),
-                false,
-            ));
-        }
     }
     if done.undo {
         raw.push((
             Id::Undo,
             String::new(),
-            keyed_width(&[], UNDO_LABEL, MEDIUM),
+            keyed_width(&[], undo_label(), medium()),
             false,
         ));
-    } else if done.hand_off {
-        raw.push((Id::Paste, String::new(), CHIP_H, false));
-        raw.push((Id::Inspect, String::new(), CHIP_H, false));
-    } else if let (Some(ask), false) = (&done.ask, listed) {
+    } else if let Some(split) = &done.split {
+        let name = ellipsize(&split.name, medium(), cap);
         raw.push((
-            Id::Ask,
-            ask.clone(),
-            keyed_width(
-                &done.ask_keys.iter().map(String::as_str).collect::<Vec<_>>(),
-                ask,
-                MEDIUM,
-            ),
-            false,
+            Id::Split,
+            name.clone(),
+            split_width(&name),
+            split.kind == super::flow::SplitKind::Queued,
         ));
+    } else {
+        if done.paste {
+            let label = tr("Paste");
+            raw.push((
+                Id::Paste,
+                label.into(),
+                keyed_width(&[], label, medium()).max(44.0),
+                false,
+            ));
+        }
+        // A filled primary ask (Allow, Restart Hex, Try again) sits in
+        // Paste's slot before any icon button (Inspect).
+        if let Some(ask) = done
+            .ask
+            .as_ref()
+            .filter(|_| done.ask_button && (!listed || done.ask_keys))
+        {
+            let width = keyed_width(&[], ask, medium()).max(44.0);
+            raw.push((Id::Ask, ask.clone(), width, true));
+        }
+        if done.inspect && !done.inspect_preview() {
+            raw.push((Id::Inspect, String::new(), CHIP_H, false));
+        }
+        // Where to send it is a click away, beside Paste, never opened for you.
+        // Over the suggestions it's Search, with the capture shortcut that
+        // opens it.
+        if let Some(ask) = done
+            .ask
+            .as_ref()
+            .filter(|_| !done.ask_button && (!listed || done.ask_keys))
+        {
+            if listed && done.ask_keys {
+                raw.push((Id::Search, ask.clone(), CHIP_H, false));
+            } else {
+                // A shortcut ask (Annotate ⌥⇧S) is a filled button, its own
+                // box beside ✕ rather than words ✕ tucks into.
+                let width = if done.ask_keys {
+                    let keys = shortcut_keycaps();
+                    let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+                    keyed_width(&keys, ask, medium()) + 2.0 * BUTTON_INSET
+                } else {
+                    keyed_width(&[], ask, medium())
+                };
+                raw.push((Id::Ask, ask.clone(), width, done.ask_keys));
+            }
+        }
     }
     raw.push((Id::Close, String::new(), CHIP_H, false));
 }
@@ -470,79 +581,11 @@ fn done_row(done: &Done, cap: f32, raw: &mut Vec<(Id, String, f32, bool)>) {
 /// moves no chip.
 #[cfg(test)]
 pub(crate) fn layout(pres: &Pres, clock: &str) -> ([f32; 4], Vec<Item>) {
-    layout_at(pres, clock, Anchor::Top)
+    layout_at(pres, clock, false)
 }
 
-/// The guesses `pres` lists as rows in a card, not as chips.
-fn card_picks(pres: &Pres) -> &[(String, String)] {
-    match pres {
-        Pres::Done(done) if tuning::get().flow != CapsuleFlow::MenuBar => &done.picks,
-        _ => &[],
-    }
-}
-
-/// [`layout`] resting at `anchor`, with a card's rows under the top line.
-pub(crate) fn layout_at(pres: &Pres, clock: &str, anchor: Anchor) -> ([f32; 4], Vec<Item>) {
-    let (mut shell, mut items) = line(pres, clock);
-    let picks = card_picks(pres);
-    let (dx, dy) = match anchor {
-        Anchor::Top => (0.0, 0.0),
-        Anchor::Notch => (0.0, -TOP),
-        Anchor::Cursor => (CURSOR_X - shell[0], CURSOR_Y - TOP),
-    };
-    shell[0] += dx;
-    shell[1] += dy;
-    for item in &mut items {
-        item.rect[0] += dx;
-        item.rect[1] += dy;
-    }
-    let rows_y = shell[1] + ISLAND_H - 2.0;
-    for (row, (name, why)) in picks.iter().enumerate() {
-        items.push(Item {
-            id: Id::Pick(row),
-            ident: format!("{name}{NOTE_OF}{why}"),
-            rect: [
-                shell[0] + ISLAND_INSET,
-                rows_y + row as f32 * PICK_H,
-                shell[2] - 2.0 * ISLAND_INSET,
-                PICK_H,
-            ],
-            active: false,
-        });
-    }
-    if !picks.is_empty() {
-        let hints_y = rows_y + picks.len() as f32 * PICK_H;
-        let digits = match picks.len() {
-            1 => "1".to_owned(),
-            n => format!("1–{n}"),
-        };
-        items.push(Item {
-            id: Id::CardHints,
-            ident: digits,
-            rect: [
-                shell[0] + ISLAND_INSET,
-                hints_y,
-                shell[2] - 2.0 * ISLAND_INSET,
-                CARD_HINTS_H,
-            ],
-            active: false,
-        });
-        shell[3] = hints_y + CARD_HINTS_H + ISLAND_INSET - shell[1];
-    }
-    // The notch's walls run up past the screen's top edge, so only its
-    // bottom corners round, and it's never narrower than the notch.
-    if anchor == Anchor::Notch {
-        let wider = (notch::MIN_WIDTH - shell[2]).max(0.0);
-        shell[0] -= wider * 0.5;
-        shell[2] += wider;
-        shell[1] -= notch::REACH;
-        shell[3] += notch::REACH;
-    }
-    (shell, items)
-}
-
-/// The capsule's one line: [`layout`] before any anchor or card.
-fn line(pres: &Pres, clock: &str) -> ([f32; 4], Vec<Item>) {
+/// A `metered` recording shows its microphone's level after the timer.
+pub(crate) fn layout_at(pres: &Pres, clock: &str, metered: bool) -> ([f32; 4], Vec<Item>) {
     let mut raw: Vec<(Id, String, f32, bool)> = Vec::with_capacity(8);
     let mut held_row = false;
     let modes = |raw: &mut Vec<(Id, String, f32, bool)>, active: Mode, phone: bool| {
@@ -563,7 +606,7 @@ fn line(pres: &Pres, clock: &str) -> ([f32; 4], Vec<Item>) {
                 raw.push((
                     Id::Record,
                     String::new(),
-                    chip_width(measure("Record", STRONG)),
+                    chip_width(measure(tr("Record"), medium())),
                     false,
                 ));
             }
@@ -573,20 +616,24 @@ fn line(pres: &Pres, clock: &str) -> ([f32; 4], Vec<Item>) {
             chips,
             phone,
             discarding,
+            pen,
         } => {
-            let lead = LEAD_TEXT_X + clock_width(clock) + LEAD_TRAIL;
+            let level = if metered { LEVEL_GAP + LEVEL_W } else { 0.0 };
+            let lead = LEAD_TEXT_X + clock_width(clock) + level + LEAD_TRAIL;
             raw.push((Id::Lead, String::new(), lead, false));
+            // The chips' row lines up with the picker's, so the pen waits
+            // for them to fold.
             if *discarding {
                 raw.push((
                     Id::Keep,
                     String::new(),
-                    chip_width(measure(KEEP_LABEL, MEDIUM)),
+                    chip_width(measure(keep_label(), medium())),
                     false,
                 ));
                 raw.push((
                     Id::Discard,
                     String::new(),
-                    chip_width(measure(DISCARD_LABEL, STRONG)),
+                    chip_width(measure(discard_label(), medium())),
                     false,
                 ));
             } else if *chips {
@@ -594,27 +641,23 @@ fn line(pres: &Pres, clock: &str) -> ([f32; 4], Vec<Item>) {
                 modes(&mut raw, Mode::Screen, *phone);
                 raw.push((Id::Close, String::new(), CHIP_H, false));
             } else {
-                raw.push((
-                    Id::Cancel,
-                    String::new(),
-                    chip_width(measure("Cancel", MEDIUM)),
-                    false,
-                ));
-                raw.push((
-                    Id::Finish,
-                    String::new(),
-                    chip_width(measure("Finish", STRONG)),
-                    false,
-                ));
+                // Icons only, each a square as tall as the row: the
+                // toolbar (the pen, lit while drawing, and the source that
+                // opens Area / Window / Screen / iPhone), then stop and
+                // cancel, parted by space, with no divider.
+                raw.push((Id::Pen, String::new(), CHIP_H, *pen == Pen::On));
+                raw.push((Id::Source, String::new(), CHIP_H, false));
+                raw.push((Id::Finish, String::new(), CHIP_H, false));
+                raw.push((Id::Cancel, String::new(), CHIP_H, false));
             }
         }
         Pres::Processing => {
-            let w = PROCESSING_TEXT_X + measure(PROCESSING, STRONG) + PROCESSING_TRAIL;
+            let w = PROCESSING_TEXT_X + measure(processing(), medium()) + PROCESSING_TRAIL;
             raw.push((Id::Processing, String::new(), w, false));
         }
         Pres::Done(done) => done_items(done, &mut raw),
     }
-    let gap_after = |i: usize| raw[i].0.gap_before(raw[i + 1].0);
+    let gap_after = |i: usize| raw[i].0.gap_before(raw[i].3, raw[i + 1].0, raw[i + 1].3);
     let mut widths: Vec<f32> = raw.iter().map(|r| r.2).collect();
     let span = |widths: &[f32], from: usize| -> f32 {
         widths[from..].iter().sum::<f32>()
@@ -626,10 +669,17 @@ fn line(pres: &Pres, clock: &str) -> ([f32; 4], Vec<Item>) {
     // it is as wide: the search grows, or ✕ moves out to the list's edge.
     // A card's top line is as wide as the card, as the list's is.
     let listed = matches!(pres, Pres::Done(Done { open: Some(_), .. }));
+    let configuring = matches!(
+        pres,
+        Pres::Done(Done {
+            always_popover: Some(_),
+            ..
+        })
+    );
     let min_w = if listed {
         LIST_W
-    } else if !card_picks(pres).is_empty() {
-        CARD_W
+    } else if configuring {
+        super::always_view::POP_W
     } else {
         0.0
     };
@@ -650,6 +700,12 @@ fn line(pres: &Pres, clock: &str) -> ([f32; 4], Vec<Item>) {
         let w = span(&widths, 0) + spread + 2.0 * ISLAND_INSET;
         (CX - w * 0.5, CX + w * 0.5)
     };
+    // The room a wide list leaves goes between the label and the actions,
+    // so they and ✕ stay one cluster at the right.
+    let cluster = raw
+        .iter()
+        .position(|r| r.0.group() != 0)
+        .unwrap_or(raw.len().saturating_sub(1));
     let mut x = l + ISLAND_INSET;
     let mut items = Vec::with_capacity(raw.len());
     for (i, (id, ident, _, active)) in raw.iter().enumerate() {
@@ -663,7 +719,7 @@ fn line(pres: &Pres, clock: &str) -> ([f32; 4], Vec<Item>) {
         if i + 1 < raw.len() {
             x += w + gap_after(i);
         }
-        if i + 2 == raw.len() {
+        if i + 1 == cluster {
             x += spread;
         }
     }
@@ -671,11 +727,8 @@ fn line(pres: &Pres, clock: &str) -> ([f32; 4], Vec<Item>) {
 }
 
 /// Where the capsule enters from and leaves to: its own width,
-/// [`TOP_FROM`] of its height, or at the notch, the notch.
-fn pose(rest: [f32; 4], anchor: Anchor) -> [f32; 4] {
-    if anchor == Anchor::Notch {
-        return notch::tucked();
-    }
+/// [`TOP_FROM`] of its height.
+fn pose(rest: [f32; 4]) -> [f32; 4] {
     [rest[0], rest[1], rest[2], rest[3] * TOP_FROM]
 }
 
@@ -702,16 +755,13 @@ impl Shown {
     pub(crate) fn text(&self) -> &str {
         self.ident.split(NOTE_OF).next().unwrap_or_default()
     }
-
-    /// A card row's quiet reason, after its name.
-    pub(crate) fn note(&self) -> &str {
-        self.ident.split(NOTE_OF).nth(1).unwrap_or_default()
-    }
 }
 
 pub(crate) struct Surface {
     pub(crate) pres: Pres,
     pub(crate) clock: String,
+    /// A recording shows its microphone's level after the timer.
+    pub(crate) metered: bool,
     pub(crate) reduced: bool,
     /// The capsule's resting rect, whether it shows, and the springs for
     /// its next change.
@@ -729,9 +779,6 @@ pub(crate) struct Surface {
     pub(crate) morph_settle: f32,
     /// Phase changes for the motion trace.
     pub(crate) events: Vec<String>,
-    /// Where the capsule rests (`capture.capsule_flow`): the app moves
-    /// the overlay when it changes.
-    pub(crate) anchor: Anchor,
     /// An entry's second frame, from the origin pose to rest, and where it
     /// goes.
     entry: Option<(f64, [f32; 4], Vec<Item>)>,
@@ -750,8 +797,9 @@ impl Surface {
         Self {
             pres: Pres::Hidden,
             clock: "0:00".into(),
+            metered: false,
             reduced: false,
-            shell: pose(shell, Anchor::Top),
+            shell: pose(shell),
             shell_on: false,
             shell_motion: tuning::get().island,
             shell_fade: tuning::get().island_scale,
@@ -761,7 +809,6 @@ impl Surface {
             morphs: 0,
             morph_settle: 0.0,
             events: Vec::new(),
-            anchor: Anchor::Top,
             entry: None,
             generation: 0,
         }
@@ -773,14 +820,9 @@ impl Surface {
         expect(dead_code, reason = "headless stills and motion runs")
     )]
     pub(crate) fn settled(mut self, pres: Pres) -> Self {
-        self.anchor = anchor_for(&pres, self.anchor);
-        let (rest, items) = layout_at(&pres, &self.clock, self.anchor);
+        let (rest, items) = layout_at(&pres, &self.clock, self.metered);
         self.shell_on = !matches!(pres, Pres::Hidden);
-        self.shell = if self.shell_on {
-            rest
-        } else {
-            pose(rest, self.anchor)
-        };
+        self.shell = if self.shell_on { rest } else { pose(rest) };
         self.items = items
             .iter()
             .map(|item| self.shown(item, tuning::get().island))
@@ -803,7 +845,7 @@ impl Surface {
     }
 
     fn highlight_for(&mut self, items: &[Item], motion: Spring) -> Option<Shown> {
-        let active = items.iter().find(|i| i.active)?;
+        let active = items.iter().find(|i| i.active && i.id.lights())?;
         self.generation += 1;
         Some(Shown {
             id: active.id,
@@ -830,6 +872,21 @@ impl Surface {
         resize
     }
 
+    /// Whether a recording shows its microphone's level. True when the
+    /// capsule re-lays out for it.
+    pub(crate) fn set_metered(&mut self, metered: bool, now: f64) -> bool {
+        if self.metered == metered {
+            return false;
+        }
+        self.metered = metered;
+        let recording = matches!(self.pres, Pres::Recording { .. });
+        if recording {
+            let same = self.pres.clone();
+            self.transition(same, now);
+        }
+        recording
+    }
+
     /// Shows `next`. Retargets keep every element's position and velocity
     /// (Rune's springs).
     pub(crate) fn set(&mut self, next: Pres, now: f64) {
@@ -848,43 +905,29 @@ impl Surface {
         let next = self.pres.clone();
         self.entry = None;
         self.instant = false;
-        let was = self.anchor;
-        self.anchor = anchor_for(&next, was);
-        // A move to the pointer is a new place: the capsule enters there.
-        let moved = was != self.anchor && self.anchor == Anchor::Cursor;
 
         if matches!(next, Pres::Hidden) {
             // Exit in place: the capsule settles back to its origin pose as
-            // it fades, and every item leaves with it. In the menu-bar flow
-            // a finished capture folds up into the menu bar instead.
-            let exit = Spring::new(tuning::get().island_scale.duration * 0.9, 0.0);
-            let fold = tuning::get().flow == CapsuleFlow::MenuBar && matches!(prev, Pres::Done(_));
-            self.shell = if fold {
-                MENU_FOLD
-            } else {
-                pose(self.shell, self.anchor)
-            };
-            if fold {
-                self.shell_motion = tuning::get().island;
-                self.shell_fade = Spring::new(tuning::get().island.duration, 0.0);
-                self.shell_on = false;
-                self.items.clear();
-                self.highlight = None;
-                return;
+            // it fades, and every item leaves with it. Under Reduce Motion
+            // it stays where it is and only fades.
+            if !self.reduced {
+                self.shell = pose(self.shell);
             }
+            let motion = tuning::get().island_scale;
             self.shell_on = false;
-            self.shell_motion = exit;
-            self.shell_fade = exit;
+            self.shell_motion = motion;
+            self.shell_fade = self.fade(motion);
             self.items.clear();
             self.highlight = None;
             return;
         }
 
-        let (rest, items) = layout_at(&next, &self.clock, self.anchor);
-        if !self.shell_on || moved || matches!(prev, Pres::Hidden) {
+        let (rest, items) = layout_at(&next, &self.clock, self.metered);
+        if !self.shell_on || matches!(prev, Pres::Hidden) {
             // Entry: this commit puts the capsule at its origin pose,
             // invisibly and instantly; the next frame springs it to rest.
-            self.shell = pose(rest, self.anchor);
+            // Under Reduce Motion it starts at rest and only fades in.
+            self.shell = if self.reduced { rest } else { pose(rest) };
             self.shell_on = false;
             self.instant = true;
             self.items.clear();
@@ -908,11 +951,11 @@ impl Surface {
                 self.morph_settle = island.duration;
             }
             self.shell_motion = island;
-            self.shell_fade = island;
+            self.shell_fade = self.fade(island);
         } else {
             let entry = tuning::get().island_scale;
             self.shell_motion = entry;
-            self.shell_fade = Spring::new(entry.duration * 0.9, 0.0);
+            self.shell_fade = self.fade(entry);
         }
         self.shell = rest;
         self.shell_on = true;
@@ -927,7 +970,7 @@ impl Surface {
         }
         // The highlight rides its chip when the chip travels and trails a
         // change of mode.
-        let active = items.iter().find(|i| i.active).cloned();
+        let active = items.iter().find(|i| i.active && i.id.lights()).cloned();
         match (&mut self.highlight, &active) {
             (Some(h), Some(a)) => {
                 h.motion = if h.id == a.id {
@@ -948,6 +991,16 @@ impl Surface {
             }
         }
         self.items.sort_by_key(|s| s.id.order());
+    }
+
+    /// The shell's fade beside `motion`: its time with no bounce, as the
+    /// HUD fades, or under Reduce Motion the HUD's short fade.
+    fn fade(&self, motion: Spring) -> Spring {
+        if self.reduced {
+            tuning::spring(REDUCED_FADE)
+        } else {
+            Spring::new(motion.duration, 0.0)
+        }
     }
 
     /// Runs an entry's second frame when it's due. True when something
@@ -971,22 +1024,6 @@ impl Surface {
     }
 }
 
-/// Where `pres` rests in the flow in use, `was` where it rested before:
-/// the cursor's card stays at the pointer through its send and Undo, and
-/// a new capture starts back under the menu bar.
-pub(crate) fn anchor_for(pres: &Pres, was: Anchor) -> Anchor {
-    match tuning::get().flow {
-        CapsuleFlow::Notch => Anchor::Notch,
-        CapsuleFlow::Cursor => match pres {
-            Pres::Done(done) if !done.picks.is_empty() => Anchor::Cursor,
-            Pres::Done(_) => was,
-            Pres::Hidden if was == Anchor::Cursor => was,
-            _ => Anchor::Top,
-        },
-        CapsuleFlow::List | CapsuleFlow::Toast | CapsuleFlow::MenuBar => Anchor::Top,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::flow::{Dest, Footer, Lead, List};
@@ -997,6 +1034,7 @@ mod tests {
             chips,
             phone: false,
             discarding: false,
+            pen: super::super::flow::Pen::Off,
         }
     }
 
@@ -1015,7 +1053,6 @@ mod tests {
             why: Some("rule".into()),
             undo,
             ask: Some("Send to…".into()),
-            ask_keys: ask_keys(),
             ..Done::plain(Lead::Check, "Sent to SEER")
         })
     }
@@ -1023,108 +1060,59 @@ mod tests {
     fn open() -> Pres {
         Pres::Done(Done {
             open: Some((
-                String::new(),
+                rune::TextEdit::default(),
                 List {
-                    suggested: vec![Dest::new("SEER", "same page")],
-                    recent: vec![Dest::new("HOME", "yesterday")],
+                    rows: vec![
+                        Dest::new("SEER", "same page"),
+                        Dest::new("HOME", "yesterday"),
+                    ],
+                    title: "Send to",
+                    min_rows: 0,
                     selected: 0,
-                    footer: Footer::KeepCopied,
+                    target: Some(0),
+                    footer: Footer::Search { remember: false },
                     always: None,
+                    queued: false,
+                    suggested: 1,
+                    arrows: false,
                 },
             )),
             ..Done::plain(Lead::Check, "")
         })
     }
 
-    fn offered() -> Pres {
-        Pres::Done(Done {
-            text: "Send to".into(),
-            picks: vec![
-                ("SEER".into(), "same page".into()),
-                ("HEX".into(), "last sent".into()),
-                ("HOME".into(), "yesterday".into()),
-            ],
-            ..Done::plain(Lead::Check, "Send to")
-        })
+    /// A recording that shows its microphone's level makes room for it
+    /// after the timer, and only then.
+    #[test]
+    fn a_metered_recording_makes_room_for_its_level() {
+        let (plain, _) = layout_at(&recording(false), "0:07", false);
+        let (metered, _) = layout_at(&recording(false), "0:07", true);
+        assert!((metered[2] - plain[2] - (LEVEL_GAP + LEVEL_W)).abs() < 1e-3);
+        let (processing, _) = layout_at(&Pres::Processing, "0:07", false);
+        assert_eq!(layout_at(&Pres::Processing, "0:07", true).0, processing);
     }
 
-    /// The cursor's card: its top line, then a row per guess inside the
-    /// walls, at the pointer; its send stays there, and a new capture goes
-    /// back under the menu bar.
+    /// Under Reduce Motion the capsule never travels: it comes in at rest,
+    /// goes out where it is, and only fades, on the HUD's short fade. No
+    /// change of width lights the edge glow.
     #[test]
-    fn the_cursor_card_lists_its_guesses_at_the_pointer() {
-        tuning::with_flow(CapsuleFlow::Cursor, || {
-            let mut s = Surface::new();
-            s.set(Pres::Processing, 0.0);
-            run(&mut s, 0.0, 1.0);
-            assert_eq!(s.anchor, Anchor::Top);
-            s.set(offered(), 1.0);
-            assert_eq!(s.anchor, Anchor::Cursor);
-            assert!(s.instant, "it enters at the pointer, not flying there");
-            run(&mut s, 1.0, 2.0);
-            let [x, y, w, h] = s.shell;
-            assert_eq!([x, y], [CURSOR_X, CURSOR_Y]);
-            assert!(w >= CARD_W - 0.5);
-            let rows: Vec<&Shown> = s
-                .items
-                .iter()
-                .filter(|i| matches!(i.id, Id::Pick(_)))
-                .collect();
-            assert_eq!(rows.len(), 3);
-            for row in rows {
-                let [rx, ry, rw, rh] = row.rect;
-                assert!(rx >= x && rx + rw <= x + w && ry >= y + ISLAND_H - 4.0);
-                assert!(ry + rh <= y + h, "{:?} inside the card", row.ident);
-            }
-            s.set(Pres::Done(Done::plain(Lead::Check, "Sent to SEER")), 2.0);
-            assert_eq!(s.anchor, Anchor::Cursor);
-            s.set(Pres::Hidden, 3.0);
-            s.set(recording(false), 4.0);
-            assert_eq!(s.anchor, Anchor::Top);
-        });
-    }
-
-    /// The notch hangs from the top edge: its walls run past it, so only
-    /// its bottom corners show, and its items sit just under the edge.
-    #[test]
-    fn the_notch_hangs_from_the_top_edge() {
-        tuning::with_flow(CapsuleFlow::Notch, || {
-            let s = Surface::new().settled(recording(false));
-            assert_eq!(s.anchor, Anchor::Notch);
-            assert!(s.shell[1] < 0.0 && s.shell[1] + s.shell[3] > ISLAND_H - 1.0);
-            assert!(
-                s.items
-                    .iter()
-                    .all(|i| (i.rect[1] - ISLAND_INSET).abs() < 1e-3)
-            );
-            let card = Surface::new().settled(offered());
-            assert_eq!(
-                card.items
-                    .iter()
-                    .filter(|i| matches!(i.id, Id::Pick(_)))
-                    .count(),
-                3
-            );
-        });
-    }
-
-    /// The menu-bar flow's guesses are chips with their numbers, and the
-    /// capsule folds up toward the menu bar as it goes.
-    #[test]
-    fn the_menu_bar_flow_folds_up_toward_the_menu_bar() {
-        tuning::with_flow(CapsuleFlow::MenuBar, || {
-            let mut s = Surface::new().settled(offered());
-            let chips = s
-                .items
-                .iter()
-                .filter(|i| matches!(i.id, Id::Pick(_)))
-                .count();
-            assert_eq!(chips, 3);
-            assert_eq!(s.shell[3], ISLAND_H, "one line, no card");
-            s.set(Pres::Hidden, 1.0);
-            assert_eq!(s.shell, MENU_FOLD);
-            assert!(!s.shell_on);
-        });
+    fn reduce_motion_only_fades_the_capsule() {
+        let mut s = Surface::new();
+        s.reduced = true;
+        s.set(recording(false), 0.0);
+        let (rest, _) = layout_at(&s.pres, &s.clock, s.metered);
+        assert_eq!(s.shell, rest, "it enters at rest");
+        let now = run(&mut s, 0.0, 1.0);
+        assert!(s.shell_on);
+        assert_eq!(s.shell_fade, tuning::spring(REDUCED_FADE));
+        s.set(Pres::Processing, now);
+        s.set(Pres::Done(Done::plain(Lead::Check, "Copied")), now + 1.0);
+        assert_eq!(s.morphs, 0, "it lights no glow");
+        let shown = s.shell;
+        s.set(Pres::Hidden, now + 2.0);
+        assert_eq!(s.shell, shown, "it leaves where it is");
+        assert!(!s.shell_on);
+        assert_eq!(s.shell_fade, tuning::spring(REDUCED_FADE));
     }
 
     #[test]
@@ -1167,10 +1155,27 @@ mod tests {
             );
             for pair in items.windows(2) {
                 let gap = pair[1].rect[0] - pair[0].rect[0] - pair[0].rect[2];
-                let want = pair[0].id.gap_before(pair[1].id);
-                assert!((gap - want).abs() < 1e-3, "{gap} != {want}");
+                let want = pair[0]
+                    .id
+                    .gap_before(pair[0].active, pair[1].id, pair[1].active);
+                // An open list's capsule is the list's width: the room that
+                // leaves goes after the label, before the actions.
+                let spread = matches!(pres, Pres::Done(Done { open: Some(_), .. }))
+                    && matches!(pair[0].id, Id::Done | Id::Why);
                 assert!(
-                    [CHIP_GAP, GROUP_GAP, 0.0, -CLOSE_HUG].contains(&want),
+                    (gap - want).abs() < 1e-3 || (spread && gap > want),
+                    "{gap} != {want}"
+                );
+                assert!(
+                    [
+                        CHIP_GAP,
+                        CHIP_GAP + 2.0,
+                        GROUP_GAP,
+                        PASTE_LEAD - LEAD_TRAIL * 0.5 - BUTTON_INSET,
+                        0.0,
+                        -CLOSE_HUG,
+                    ]
+                    .contains(&want),
                     "{want}"
                 );
             }
@@ -1183,15 +1188,15 @@ mod tests {
     }
 
     /// The Undo chip is laid out as wide as it's drawn: its label in
-    /// MEDIUM, with no shortcut beside it.
+    /// the kit's `ui_medium`, with no shortcut beside it.
     #[test]
     fn the_undo_chip_is_as_wide_as_its_label_is_drawn() {
         let (_, items) = layout(&ruled(true), "0:00");
         let undo = items.iter().find(|i| i.id == Id::Undo).unwrap();
-        assert_eq!(undo.rect[2], keyed_width(&[], UNDO_LABEL, MEDIUM));
+        assert_eq!(undo.rect[2], keyed_width(&[], undo_label(), medium()));
         assert_ne!(
-            keyed_width(&[], UNDO_LABEL, MEDIUM),
-            keyed_width(&[], UNDO_LABEL, STRONG)
+            keyed_width(&[], undo_label(), medium()),
+            keyed_width(&[], undo_label(), small())
         );
     }
 
@@ -1258,18 +1263,19 @@ mod tests {
     }
 
     #[test]
-    fn a_written_copy_offers_paste_and_inspect_as_icons() {
+    fn a_written_copy_has_room_for_the_paste_label_beside_inspect() {
         let copied = Pres::Done(Done {
-            hand_off: true,
+            paste: true,
+            inspect: true,
             ..Done::plain(Lead::Check, "")
         });
         let (_, items) = layout(&copied, "0:00");
         let ids: Vec<Id> = items.iter().map(|i| i.id).collect();
         assert_eq!(ids, [Id::Done, Id::Paste, Id::Inspect, Id::Close]);
-        for id in [Id::Paste, Id::Inspect] {
-            let icon = items.iter().find(|i| i.id == id).unwrap();
-            assert_eq!(icon.rect[2], CHIP_H, "{id:?} is an icon");
-        }
+        let paste = &items[1];
+        assert_eq!(paste.ident, tr("Paste"));
+        assert_eq!(paste.rect[2], chip_width(measure(&paste.ident, medium())));
+        assert!(paste.rect[0] + paste.rect[2] < items[2].rect[0]);
     }
 
     #[test]
@@ -1314,11 +1320,11 @@ mod tests {
 
     #[test]
     fn long_names_end_in_an_ellipsis() {
-        let cut = ellipsize("OpenCode Desktop · Problems board rewrite", MEDIUM, 120.0);
+        let cut = ellipsize("OpenCode Desktop · Problems board rewrite", medium(), 120.0);
         assert!(
-            cut.ends_with('…') && measure(&cut, MEDIUM) <= 120.0,
+            cut.ends_with('…') && measure(&cut, medium()) <= 120.0,
             "{cut}"
         );
-        assert_eq!(ellipsize("HEX", MEDIUM, 120.0), "HEX");
+        assert_eq!(ellipsize("HEX", medium(), 120.0), "HEX");
     }
 }

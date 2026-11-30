@@ -46,7 +46,7 @@ pub fn configured_captures_dir(value: &str) -> Option<PathBuf> {
     }
     let path = match value.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
-            dirs::home_dir()?.join(rest.trim_start_matches(['/', '\\']))
+            scrawl_router::user_dirs::home_dir()?.join(rest.trim_start_matches(['/', '\\']))
         }
         _ => PathBuf::from(value),
     };
@@ -65,12 +65,12 @@ pub fn configured_captures_dir(value: &str) -> Option<PathBuf> {
 /// Linux.
 pub fn builtin_captures_dir() -> PathBuf {
     if cfg!(any(target_os = "windows", target_os = "linux")) {
-        dirs::data_local_dir()
+        scrawl_router::user_dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("scrawl")
             .join("captures")
     } else {
-        dirs::home_dir()
+        scrawl_router::user_dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("Library/Application Support/scrawl/captures")
     }
@@ -119,10 +119,16 @@ pub fn reveal_path(target: &Path) -> Result<()> {
 }
 
 pub fn resolve_bundle_dir(path_or_id: &Path) -> Result<PathBuf> {
+    if path_or_id.is_absolute() {
+        return scrawl_router::bundle::resolve_bundle_dir_in(None, path_or_id);
+    }
     scrawl_router::bundle::resolve_bundle_dir_in(Some(&default_captures_dir()), path_or_id)
 }
 
 pub fn load_bundle(bundle_dir: &Path) -> Result<(PathBuf, ScrawlBundle)> {
+    if bundle_dir.is_absolute() {
+        return scrawl_router::bundle::load_bundle_in(None, bundle_dir);
+    }
     scrawl_router::bundle::load_bundle_in(Some(&default_captures_dir()), bundle_dir)
 }
 
@@ -167,40 +173,66 @@ impl Clipboard for SystemClipboard {
 
 #[cfg(target_os = "macos")]
 pub fn copy_string_to_clipboard(content: &str) -> Result<()> {
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
-    use objc2_foundation::{NSArray, NSString};
+    objc2::rc::autoreleasepool(|_| {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+        use objc2_foundation::{NSArray, NSString};
 
-    let text = NSString::from_str(content);
-    let pasteboard = NSPasteboard::generalPasteboard();
-    unsafe {
-        let types = NSArray::from_slice(&[NSPasteboardTypeString]);
-        pasteboard.clearContents();
-        pasteboard.declareTypes_owner(&types, None);
-        ensure!(
-            pasteboard.setString_forType(&text, NSPasteboardTypeString),
-            "Could not copy text to clipboard"
-        );
-    }
-    Ok(())
+        let text = NSString::from_str(content);
+        let pasteboard = NSPasteboard::generalPasteboard();
+        unsafe {
+            let types = NSArray::from_slice(&[NSPasteboardTypeString]);
+            pasteboard.clearContents();
+            pasteboard.declareTypes_owner(&types, None);
+            ensure!(
+                pasteboard.setString_forType(&text, NSPasteboardTypeString),
+                "Could not copy text to clipboard"
+            );
+        }
+        Ok(())
+    })
 }
 
 #[cfg(target_os = "macos")]
 pub fn copy_png_to_clipboard(png_bytes: &[u8]) -> Result<()> {
-    use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
-    use objc2_foundation::{NSArray, NSData};
+    objc2::rc::autoreleasepool(|_| {
+        use objc2_app_kit::{NSPasteboard, NSPasteboardTypePNG};
+        use objc2_foundation::{NSArray, NSData};
 
-    let data = NSData::with_bytes(png_bytes);
-    let pasteboard = NSPasteboard::generalPasteboard();
-    unsafe {
-        let types = NSArray::from_slice(&[NSPasteboardTypePNG]);
+        let data = NSData::with_bytes(png_bytes);
+        let pasteboard = NSPasteboard::generalPasteboard();
+        unsafe {
+            let types = NSArray::from_slice(&[NSPasteboardTypePNG]);
+            pasteboard.clearContents();
+            pasteboard.declareTypes_owner(&types, None);
+            ensure!(
+                pasteboard.setData_forType(Some(&data), NSPasteboardTypePNG),
+                "Could not copy PNG image to clipboard"
+            );
+        }
+        Ok(())
+    })
+}
+
+/// `path` alone on the clipboard, as a file URL, so a paste into Finder, an
+/// agent, or a chat attaches the file.
+#[cfg(target_os = "macos")]
+pub fn copy_file_to_clipboard(path: &Path) -> Result<()> {
+    use objc2::runtime::ProtocolObject;
+    use objc2_app_kit::NSPasteboard;
+    use objc2_foundation::{NSArray, NSURL};
+
+    objc2::rc::autoreleasepool(|_| {
+        let url = NSURL::from_file_path(path)
+            .ok_or_else(|| anyhow::anyhow!("not a file path: {}", path.display()))?;
+        let pasteboard = NSPasteboard::generalPasteboard();
         pasteboard.clearContents();
-        pasteboard.declareTypes_owner(&types, None);
+        let objects = NSArray::from_retained_slice(&[ProtocolObject::from_retained(url)]);
         ensure!(
-            pasteboard.setData_forType(Some(&data), NSPasteboardTypePNG),
-            "Could not copy PNG image to clipboard"
+            pasteboard.writeObjects(&objects),
+            "Could not put the file on the clipboard"
         );
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 #[cfg(target_os = "windows")]
@@ -227,6 +259,7 @@ fn copy_loaded_bundle_to_clipboard(
     let summary = crate::sketch::summary_markdown(bundle, directory);
     #[cfg(target_os = "windows")]
     if experiment("clipboardImage")
+        && !bundle.keyframes.is_empty()
         && let Ok(image) = fs::read(directory.join(&bundle.contact_sheet))
         && crate::win::clipboard::set_png_and_text(&image, Some(&summary)).is_ok()
     {
@@ -285,8 +318,15 @@ fn paste_loaded_bundle_image_and_text(
     paste: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
     let sheet_path = directory.join(&bundle.contact_sheet);
-    let image = fs::read(&sheet_path).context("Could not read contact sheet")?;
     let summary = crate::sketch::summary_markdown(bundle, directory);
+    if bundle.keyframes.is_empty() {
+        // No screen: the words alone, never a blank sheet.
+        crate::capture::wait_for_modifiers_released(350);
+        copy_string_to_clipboard(&summary)?;
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        return paste();
+    }
+    let image = fs::read(&sheet_path).context("Could not read contact sheet")?;
 
     crate::capture::wait_for_modifiers_released(350);
 
@@ -575,7 +615,7 @@ pub fn default_config_path() -> PathBuf {
     std::env::var_os("SCRAWL_CONFIG")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            dirs::home_dir()
+            scrawl_router::user_dirs::home_dir()
                 .unwrap_or_else(|| PathBuf::from("."))
                 .join(".config/scrawl/config.json")
         })
@@ -876,7 +916,8 @@ fn router_env_from(path: &Path) -> scrawl_router::env::Env {
     if let Ok(host) = std::env::var("SCRAWL_AGENT_HOST") {
         config.agent_host = Some(host);
     }
-    let support = dirs::home_dir().map(|home| home.join("Library/Application Support/scrawl"));
+    let support = scrawl_router::user_dirs::home_dir()
+        .map(|home| home.join("Library/Application Support/scrawl"));
     let router = std::env::var_os("SCRAWL_ROUTER_DIR")
         .map(PathBuf::from)
         .or_else(|| support.as_ref().map(|s| s.join("router")));
@@ -1362,7 +1403,7 @@ mod tests {
         fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         fs::write(
             &config_path,
-            br#"{"agentHost":"studio","agentOpencode":"~/bin/opencode2","usbApps":["com.example.UpDown"],"customKey":42}"#,
+            br#"{"agentHost":"studio","agentOpencode":"~/bin/opencode","usbApps":["com.example.UpDown"],"customKey":42}"#,
         )
         .unwrap();
 
@@ -1517,7 +1558,7 @@ mod tests {
 
     #[test]
     fn captures_dir_takes_absolute_and_home_paths_only() {
-        let home = dirs::home_dir().unwrap();
+        let home = scrawl_router::user_dirs::home_dir().unwrap();
         assert_eq!(configured_captures_dir("~"), Some(home.clone()));
         assert_eq!(
             configured_captures_dir(" ~/Scrawl Captures "),

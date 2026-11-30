@@ -6,6 +6,8 @@
 //! 30 min) for a day, then renames it `.deliver-failed.json`. Retention leaves a bundle with a
 //! pending delivery alone.
 
+pub mod annotations;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,6 +24,17 @@ pub const FAILED: &str = ".deliver-failed.json";
 pub const PROMPT: &str = "prompt.json";
 
 const GIVE_UP_AFTER_MS: u64 = 24 * 60 * 60 * 1000;
+/// Nor more tries than this, whatever the backoff.
+const MAX_ATTEMPTS: u32 = 20;
+
+/// Whether OpenCode answered that the session doesn't exist (HTTP 404).
+fn session_gone(err: &anyhow::Error) -> bool {
+    crate::opencode::http_status(err) == Some(404)
+        || err.chain().any(|cause| {
+            let text = cause.to_string();
+            text.contains("Session not found") || text.contains("SessionNotFoundError")
+        })
+}
 const SCAN_EVERY: Duration = Duration::from_secs(15);
 
 /// What happened once a received recording's bundle was built.
@@ -133,9 +146,7 @@ impl Pending {
     }
 
     pub fn write(&self, bundle: &Path) -> Result<()> {
-        let tmp = bundle.join(".deliver.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
-        std::fs::rename(&tmp, bundle.join(PENDING))
+        crate::bundle::replace_private(&bundle.join(PENDING), &serde_json::to_vec_pretty(self)?)
             .with_context(|| format!("Could not write {}", bundle.join(PENDING).display()))
     }
 
@@ -216,18 +227,44 @@ pub fn retry_due(captures: &Path, now: u64, forward: Forward) -> Report {
 
 /// [`retry_due`] on `machine`, skipping markers another Mac wrote.
 fn retry_due_on(captures: &Path, now: u64, forward: Forward, machine: Option<&str>) -> Report {
-    let mut report = Report::default();
+    retry_matching(captures, now, forward, machine, |p| {
+        p.extension().is_some_and(|ext| ext == "scrawl") || p.join(PROMPT).is_file()
+    })
+}
+
+fn retry_matching(
+    captures: &Path,
+    now: u64,
+    forward: Forward,
+    machine: Option<&str>,
+    accepts: impl Fn(&Path) -> bool,
+) -> Report {
     let Ok(entries) = std::fs::read_dir(captures) else {
-        return report;
+        return Report::default();
     };
     let mut bundles: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            (p.extension().is_some_and(|ext| ext == "scrawl") || p.join(PROMPT).is_file())
-                && p.join(PENDING).is_file()
+            p.join(PENDING)
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+                && accepts(p)
         })
         .collect();
     bundles.sort();
+    retry_selected(bundles, now, forward, machine, |_, _| true)
+}
+
+/// Retry only locations selected by the host, checking the exact pending
+/// record it authorized. A package arriving in a folder is not a send.
+fn retry_selected(
+    bundles: Vec<PathBuf>,
+    now: u64,
+    forward: Forward,
+    machine: Option<&str>,
+    authorized: impl Fn(&Path, &Pending) -> bool,
+) -> Report {
+    let mut report = Report::default();
     for dir in bundles {
         let mut pending = match Pending::read(&dir) {
             Ok(pending) => pending,
@@ -238,6 +275,9 @@ fn retry_due_on(captures: &Path, now: u64, forward: Forward, machine: Option<&st
                 continue;
             }
         };
+        if !authorized(&dir, &pending) {
+            continue;
+        }
         if !pending.retried_on(machine) {
             // Copied from another Mac, which retries its own; once that Mac would have given
             // up, it stops keeping the bundle from retention here.
@@ -263,9 +303,14 @@ fn retry_due_on(captures: &Path, now: u64, forward: Forward, machine: Option<&st
             Err(err) => {
                 pending.attempts += 1;
                 pending.last_error = short(&format!("{err:#}"));
-                if now.saturating_sub(pending.first_at) >= GIVE_UP_AFTER_MS {
+                // A session that's gone never comes back: no retry reaches it.
+                let gone = session_gone(&err);
+                if gone
+                    || pending.attempts >= MAX_ATTEMPTS
+                    || now.saturating_sub(pending.first_at) >= GIVE_UP_AFTER_MS
+                {
                     scrawl_log(format!(
-                        "deliver: giving up on {} after {} tries over a day ({})",
+                        "deliver: giving up on {} after {} tries ({})",
                         dir.display(),
                         pending.attempts,
                         pending.last_error
@@ -461,6 +506,26 @@ mod tests {
         assert_eq!(pending.machine, crate::util::machine_id());
         #[cfg(target_os = "macos")]
         assert_eq!(pending.machine.as_deref().map(str::len), Some(32));
+    }
+
+    fn gone(_: &Path, session: &str) -> Result<()> {
+        Err(anyhow::anyhow!(
+            "Session not found: {session}: OpenCode API failed: HTTP 404"
+        ))
+    }
+
+    #[test]
+    fn gives_up_at_once_when_the_session_is_gone() {
+        let captures = temp_captures();
+        let bundle = captures.join("scrawl-3-c.scrawl");
+        std::fs::create_dir_all(&bundle).unwrap();
+        Pending::new("ses_x", "X", None, "offline", 0)
+            .write(&bundle)
+            .unwrap();
+        let report = retry_due(&captures, 60_000, gone);
+        assert_eq!(report.given_up, 1);
+        assert!(!bundle.join(PENDING).exists() && bundle.join(FAILED).exists());
+        std::fs::remove_dir_all(captures).unwrap();
     }
 
     #[test]

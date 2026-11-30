@@ -1,69 +1,65 @@
-# HEX For iOS
+# Hex for iPhone
 
-**Status:** Native prototype, not the distributed macOS product. The containing
-app records a temporary WAV, transcribes on-device with Apple Speech or
-FluidAudio Parakeet V2, and attempts to remove the file after inference,
-cancellation, or failure. A crash, recording-setup failure, or failed deletion
-can leave a file in the app's temporary directory until iOS removes it. The
-keyboard extension requests jobs and inserts completed text; it does not own
-the microphone or speech model.
+**Status:** Internal TestFlight app (`HEXMobile`), custom keyboard extension
+(`HEXKeyboard`), and Live Activity + Control Center widget extension
+(`HEXWidgets`). Dictation runs on the iPhone: Apple Speech on iOS 26+
+(`SpeechTranscriber`, or `DictationTranscriber` for the languages it lacks),
+FluidAudio Parakeet V2 (iOS 18+, English), and `SFSpeechRecognizer` before
+iOS 26. The keyboard dictates by itself on iOS 26+ (in-keyboard dictation), or
+over the shared App Group (`group.anomaly.hex.mobile`) in a warm session.
+Audio never leaves the iPhone, and Hex removes each capture's file after
+inference, cancellation, or failure.
 
-## Build On A Physical iPhone
+This README is the map. Each area's detail lives in `docs/`, and the doc for
+the area you touch is the spec for it.
 
-Useful microphone and inference testing requires a physical iPhone. The
-simulator verifies compilation and UI only.
+## Area docs
 
-Prerequisites:
+| Doc | What it covers |
+| --- | --- |
+| [`docs/onboarding-and-setup.md`](docs/onboarding-and-setup.md) | First run, the setup sheet, Full Access, opening Hex from the keyboard, cold start and the handoff |
+| [`docs/keyboard.md`](docs/keyboard.md) | The full keyboard and dictation bar: the Hex key, auto-start, push to talk, autocorrect and the typing models, Learn how I type, Adaptive touch, swipe typing, languages and layouts, size and touch targets, iPhone Duo and iPad, emoji, the Dot Scope |
+| [`docs/dictation.md`](docs/dictation.md) | Engines and speech models, warm sessions, styles and cleanup, dictation language, translation, live dictation (Live words), capture and audio, Action Button and Live Activity |
+| [`docs/settings-and-home.md`](docs/settings-and-home.md) | Home's screen, the four Settings pages, the Labs list, and every `--snap-state` scene |
+| [`docs/build-and-test.md`](docs/build-and-test.md) | Prerequisites, generating the project, the cleanup tagger's model, the emoji index, replaying real typing |
+| [`docs/verification.md`](docs/verification.md) | What the simulator proves, what needs a physical iPhone, and the measured numbers behind each check |
+| [`docs/releasing.md`](docs/releasing.md) | TestFlight releases: marketing version, App Store versions, tags and the Xcode Cloud workflow |
+| [`docs/acknowledgements.md`](docs/acknowledgements.md) | Third-party data, models and their licences, shown in Settings › Acknowledgements |
+| [`docs/typing-logs.md`](docs/typing-logs.md) | Record typing logs: files, NDJSON schema and events |
 
-- Xcode 26 or newer.
-- [XcodeGen](https://github.com/yonaskolb/XcodeGen) 2.46.0 or newer.
-- An Apple development team that can sign an app and keyboard extension.
+## Layout
 
-Before generating the project, replace the checked-in development team and
-bundle identifiers in `project.yml`. Create an App Group in your Apple developer
-account and use the same identifier in `HEXMobile/HEXMobile.entitlements`,
-`HEXKeyboard/HEXKeyboard.entitlements`, and `KeyboardBridge.appGroup` in
-`HEXShared/KeyboardBridge.swift`.
+| Path | What's there |
+| --- | --- |
+| `HEXMobile/` | The containing app: Home, onboarding, Settings, the dictation controller |
+| `HEXKeyboard/` | The keyboard extension, its dictation bar and in-keyboard dictation |
+| `HEXShared/` | Shared by both: the full keyboard engine, layouts, typing models, cleanup, Dot Scope |
+| `HEXActivity/`, `HEXWidgets/` | ActivityKit attributes and intents, the Live Activity and Control Center widgets |
+| `HEXMobileTests/` | Unit tests, run with `xcodebuild test` |
+| `benchmark/`, `scripts/` | Typing replays; build-time helpers for the cleanup model, emoji index and typing models |
+| `ci_scripts/` | Xcode Cloud's post-clone step |
 
-Generate the project:
+## Build and test
+
+Prerequisites: Xcode 26+ and [XcodeGen](https://github.com/yonaskolb/XcodeGen) 2.46.0+.
 
 ```sh
 cd ios
+scripts/fetch-cleanup-model.sh   # the cleanup tagger's Core ML model, kept out of git
 xcodegen generate
-open HEXMobile.xcodeproj
+xcodebuild test -project HEXMobile.xcodeproj -scheme HEXMobile -destination "id=<SIM_UDID>"
 ```
 
-On iOS 26, HEX prefers Apple's on-device `SpeechTranscriber`. iOS installs and
-maintains its language asset. On iOS 17-25 or when Apple Speech is unavailable,
-HEX uses the English-only FluidAudio Parakeet V2 fallback. The progress bar
-covers asset download and model preparation. An Apple Speech authorization or
-preparation failure is reported as an error, not retried through Parakeet.
+No CI job compiles or tests the iOS targets, so these checks run only in a local
+`xcodebuild test`. The emoji index files are generated and committed: after
+changing `scripts/emoji-aliases-en.txt` or the sources, run
+`scripts/build-emoji-data.py`.
 
-## Test The Keyboard
+What each run covers, and what needs a physical iPhone, is in
+[`docs/build-and-test.md`](docs/build-and-test.md) and
+[`docs/verification.md`](docs/verification.md).
 
-1. Launch HEX and prepare its speech model. Grant Speech Recognition access if
-   Apple Speech requests it. Microphone access is requested when you first start
-   a recording or keyboard session.
-2. Add **HEX Keyboard** under **Settings > General > Keyboard > Keyboards**.
-3. Enable **Allow Full Access**. iOS requires this for the keyboard extension to
-   use the private App Group shared with its containing app. The keyboard
-   extension does not use Full Access for network, microphone, or model access.
-4. Open a text field, switch to HEX Keyboard, and tap **Open HEX**.
-5. Grant Microphone access if prompted. HEX prepares a 15-minute keyboard session
-   and may immediately start the pending recording. Return to the previous app
-   with the bottom-edge gesture.
-6. If the keyboard says **Listening**, tap **Stop and insert**. If it says
-   **Ready**, tap **Record** first.
+## Docs
 
-The orange microphone indicator remains visible while the containing app owns
-an active keyboard session. Each recording stops automatically after 60 seconds;
-recordings shorter than 300 ms are discarded.
-
-## App Review Notes
-
-HEX requires no account or sign-in. To review keyboard dictation, follow the
-steps above. Full Access is required only for the App Group bridge between the
-keyboard and containing app. Speech inference stays on-device, the keyboard
-extension does not access the microphone or network, and HEX removes temporary
-recording audio on a best-effort basis after each handled job, subject to the
-cleanup limitations above.
+Change an area doc in the same commit as the behaviour it describes. Facts that
+only apply to one area belong in that area's doc; this README stays a map.

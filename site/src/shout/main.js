@@ -11,6 +11,7 @@ import { GpuRenderer } from "./gpu.js"
 import { Words } from "./words.js"
 import { AudioEngine } from "./audio.js"
 import { ScreenBreak } from "./screen-break.js"
+import { setGlow } from "../glow.ts"
 
 const CAPTURE = import.meta.env.VITE_SHOUT_CAPTURE === "1"
 // The poster box is this many head radii wide (head, hair, and halo).
@@ -148,7 +149,7 @@ function measureAvoid() {
   }
   // Also measure individual hero children so wide containers never hide inner bounds, and unify the hero stack
   // from above h1 all the way to the bottom of the viewport so no card ever wedges between copy and Download.
-  for (const el of root.querySelectorAll(".hero h1, .hero__copy p, .hero .download, .hero .command, .hero .requirements, .hero .download-note, .hero .platforms")) {
+  for (const el of root.querySelectorAll(".hero h1, .hero__copy p, .hero .download, .hero .command, .hero .install__os, .hero .install__methods")) {
     const e = el.getBoundingClientRect()
     if (e.width <= 0 || e.height <= 0) continue
     heroL = Math.min(heroL, e.left - r.left - 34)
@@ -466,8 +467,8 @@ function spawnCard(at, opts = {}) {
   const spot = resolveAvoid(rawSpot.x, rawSpot.y, hw + PAD * 0.75 * s, hh + PAD * 0.75 * s)
   if (!cards.alloc(c)) return null
   if (!opts.kind) recentKinds = [kind, ...recentKinds].slice(0, 2)
-  const cue = { chat: "knock", dm: "knock", mail: "swoosh", messages: "bubble", calendar: "pop", review: "pop", issue: "pop", tweet: "bubble", discord: "knock", opencode: "pop" }[kind]
-  audio.sfx(cue, { gain: lerp(0.55, 0.3, I), rate: rnd(0.95, 1.06) * lerp(1, 1.12, I), pan: (spot.x / W) * 1.4 - 0.7 })
+  // Arrivals stay silent while the blast plays so they never fight the explosion.
+  if (!blastStage) audio.arrive(kind, { gain: lerp(1, 0.6, I), rate: rnd(0.97, 1.04) * lerp(1, 1.1, I), pan: (spot.x / W) * 1.4 - 0.7 })
   const baseScale = cardScale()
   const fromRight = spot.x > W / 2 ? 1 : -1
   Object.assign(c, {
@@ -779,7 +780,7 @@ function pressKey(down, rect) {
   }
 }
 
-function explodeKeycap(rect) {
+function explodeKeycap(rect, key = "option") {
   if (keycapExploded || reduced) return
   keycapExploded = true
   root.setAttribute("data-key-exploded", "")
@@ -791,8 +792,9 @@ function explodeKeycap(rect) {
   const kw = rect && rect.width > 0 ? rect.width : 124
   const kh = rect && rect.height > 0 ? rect.height : 102
 
-  // 1. Textured keycap atlas slot fractured into Voronoi chunks (cap face with ⌥ + "option", bevels, amber LED)
-  const kc = cards.makeKeycap()
+  // 1. Textured keycap atlas slot fractured into Voronoi chunks (cap face with the
+  // selected OS's legend, bevels, amber LED)
+  const kc = cards.makeKeycap(key)
   if (kc) {
     const cols = 6
     const rows = 4
@@ -2354,6 +2356,7 @@ function step(realDt) {
   const c = headPos()
   const sy = 1 + head.stretch.x
   renderer.draw((lastScene = {
+    keepCardsLegible: blastStage === "fire" || blastStage === "blast" || blastStage === "stare",
     w: W,
     h: H,
     time,
@@ -2441,8 +2444,12 @@ on(root, "pointerdown", (e) => {
 // idle head runs at a reduced rate; reduced motion draws one still frame.
 let last = performance.now()
 let raf = 0
+let idleTimer = 0
+const keycap = root.querySelector(".keycap")
 let visible = true
 let idleAcc = 0
+const IDLE_STEP = 1 / 31
+const IDLE_LEAD_MS = 16
 const frame = (now) => {
   raf = 0
   const dt = (now - last) / 1000
@@ -2451,15 +2458,29 @@ const frame = (now) => {
   else {
     // Idle: 30 fps is plenty for a breathing head and halves the GPU work before the click.
     idleAcc += dt
-    if (idleAcc >= 1 / 31) {
+    if (idleAcc >= IDLE_STEP) {
       step(idleAcc)
       idleAcc = 0
+      // The key's glow pulse moves in the head's frame (../glow.ts).
+      if (keycap) setGlow(keycap, now)
     }
   }
-  if (visible && !document.hidden && !(reduced && !started)) raf = requestAnimationFrame(frame)
+  if (!visible || document.hidden || (reduced && !started)) return
+  if (started) raf = requestAnimationFrame(frame)
+  else {
+    // Between idle steps a timer waits, not a frame callback per vsync: on a 165 Hz display those were
+    // 135 wakeups a second that drew nothing. It wakes about a frame and a half early: a page that asks for a
+    // frame from idle gets a slot already under way, and a step drawn in it showed a vsync late every time.
+    idleTimer = setTimeout(() => {
+      idleTimer = 0
+      raf = requestAnimationFrame(frame)
+    }, Math.max(0, (IDLE_STEP - idleAcc) * 1000 - IDLE_LEAD_MS))
+  }
 }
 const wake = () => {
   if (raf || !visible || document.hidden || (reduced && !started) || capture) return
+  clearTimeout(idleTimer)
+  idleTimer = 0
   last = performance.now()
   raf = requestAnimationFrame(frame)
 }
@@ -2478,7 +2499,7 @@ const ro = new ResizeObserver(() => {
   if (!raf) step(0)
 })
 ro.observe(root)
-for (const el of root.querySelectorAll(".hero, .hero__copy, .hero__action, .platforms")) ro.observe(el)
+for (const el of root.querySelectorAll(".hero, .hero__copy, .hero__action")) ro.observe(el)
 resize()
 if (reduced) head.smile.x = 1
 step(0)
@@ -2526,7 +2547,7 @@ if (capture) {
       })),
     }),
     pressKey: (down, rect) => pressKey(down, rect),
-    explodeKey: (rect) => explodeKeycap(rect),
+    explodeKey: (rect, key) => explodeKeycap(rect, key),
     focus: () => {
       const c = head.target && head.target.state !== "dead" ? head.target : live.find((o) => o.state === "typing")
       return c ? { x: c.x, y: c.y, kind: c.kind } : null
@@ -2541,12 +2562,12 @@ return {
   pressKey,
   explodeKey: explodeKeycap,
   // Call from a click with an AudioContext created inside that gesture.
-  async start({ context, muted, keyRect }) {
+  async start({ context, muted, keyRect, key }) {
     if (started) return
     audio.attach(context, { muted })
     if (!reduced) {
       audio.keyBoom()
-      explodeKeycap(keyRect)
+      explodeKeycap(keyRect, key)
     }
     wake()
     const [m] = await Promise.all([import("./audio/manifest.json").then((x) => x.default), cards.ready])
@@ -2571,6 +2592,8 @@ return {
     screenBreak.destroy()
     if (raf) cancelAnimationFrame(raf)
     raf = 0
+    clearTimeout(idleTimer)
+    idleTimer = 0
     visible = false
     audio.close()
   },

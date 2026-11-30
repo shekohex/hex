@@ -1,11 +1,12 @@
 //! The capture's copy of the microphone timeline: a bounded sink that never
 //! blocks the timeline. The macOS audio owner (`dictation_audio`) and the
-//! Linux listener (`linux_dictation`) feed it the same way.
+//! Linux and Windows listeners (`linux_dictation`, `windows_dictation`) feed
+//! it the same way.
 
 use std::sync::mpsc::{SyncSender, TrySendError};
-use std::time::Duration;
 
 use crate::audio::CaptureInstant;
+use crate::dictation::CHUNK_GAP_TOLERANCE;
 
 /// Audio for the `capture` experiment's sink, on the dictation timeline.
 #[derive(Debug)]
@@ -31,9 +32,6 @@ pub struct CaptureSinkClosed {
     /// The end of the audio the sink accounted for, delivered or as a gap.
     pub accounted_through: CaptureInstant,
 }
-
-/// A gap shorter than this is jitter between chunks, not missing audio.
-const GAP_TOLERANCE: Duration = Duration::from_millis(50);
 
 /// The capture sink inside the owner. It never blocks the timeline: a full
 /// sink drops audio and records the span as a gap to send once it has room.
@@ -74,7 +72,7 @@ impl CaptureSink {
             samples = &samples[frames.min(samples.len())..];
             from = self.since;
         } else if from > self.accounted_through
-            && from.duration_since(self.accounted_through) > GAP_TOLERANCE
+            && from.duration_since(self.accounted_through) > CHUNK_GAP_TOLERANCE
         {
             self.extend_gap(self.accounted_through, from);
         }
@@ -130,16 +128,16 @@ impl CaptureSink {
     }
 }
 
-/// The Linux listener's timeline: it reads the microphone in its own loop
+/// The Linux or Windows listener's timeline: it reads the microphone in its own loop
 /// and feeds each chunk here, so the sink sits behind a short lock. The
 /// stream's timestamps count from when it opened; each stream is anchored to
 /// the monotonic clock at its first chunk after a sink opens, which puts its
 /// audio on the same clock as [`CaptureInstant::now`].
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 #[derive(Default)]
 pub struct ListenerTimeline(std::sync::Mutex<ListenerState>);
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 #[derive(Default)]
 struct ListenerState {
     sink: Option<CaptureSink>,
@@ -147,7 +145,7 @@ struct ListenerState {
     offset: Option<i128>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 impl ListenerTimeline {
     fn state(&self) -> std::sync::MutexGuard<'_, ListenerState> {
         self.0.lock().unwrap_or_else(|error| error.into_inner())
@@ -184,7 +182,7 @@ impl ListenerTimeline {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(target_os = "macos"))]
 impl super::AudioTimeline for ListenerTimeline {
     fn open_sink(
         &self,

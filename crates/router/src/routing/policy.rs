@@ -60,8 +60,9 @@ impl AutoSend {
 }
 
 /// Whether a send rests on a source that's obeyed rather than guessed: an address (a choice, a
-/// recorded destination), a session named at the start, a `routing.sites` or `routing.apps`
-/// rule, a signed page or its publisher, the localhost port, or a dev build's checkout.
+/// recorded destination), a session named at the start, a `routing.sites`, `routing.apps` or
+/// `routing.terminals` rule, a signed page or its publisher, the localhost port, or a dev build's
+/// checkout.
 pub fn obeyed(to: &Scored) -> bool {
     matches!(
         to.lead().map(|r| r.basis),
@@ -70,8 +71,10 @@ pub fn obeyed(to: &Scored) -> bool {
                 | Basis::Recorded
                 | Basis::Clue(
                     Source::Named
+                        | Source::Signed
                         | Source::Rule
                         | Source::AppRule
+                        | Source::TerminalRule
                         | Source::Page
                         | Source::Port
                         | Source::Publisher
@@ -81,12 +84,15 @@ pub fn obeyed(to: &Scored) -> bool {
     )
 }
 
-/// Whether a send rests on a rule the person saved: a `routing.sites` or `routing.apps` rule
-/// (an "Always send … here" among them). Hex sends only these without asking.
-pub fn saved_rule(to: &Scored) -> bool {
+/// Whether a send rests on something set down ahead of time: a page that names its session, or
+/// a `routing.sites`, `routing.apps` or `routing.terminals` rule the person saved (an "Always
+/// send … here" among them). Hex sends only these without asking.
+pub fn explicit(to: &Scored) -> bool {
     matches!(
         to.lead().map(|r| r.basis),
-        Some(Basis::Clue(Source::Rule | Source::AppRule))
+        Some(Basis::Clue(
+            Source::Signed | Source::Rule | Source::AppRule | Source::TerminalRule
+        ))
     )
 }
 
@@ -174,8 +180,9 @@ pub fn suggest(
 // MARK: General-purpose apps
 
 /// Apps whose captures are about anything: no `routing.apps` rule may name them, and Scrawl
-/// never offers one. An entry covers its own bundle ID and any below it (`ai.opencode.desktop`
-/// covers `ai.opencode.desktop.beta`).
+/// never offers one. An entry covers its own identifier and any below it (`ai.opencode.desktop`
+/// covers `ai.opencode.desktop.beta`). macOS entries are bundle IDs; Windows ones are
+/// executable file names.
 pub const GENERAL_APPS: &[&str] = &[
     // Browsers
     "com.apple.safari",
@@ -203,6 +210,31 @@ pub const GENERAL_APPS: &[&str] = &[
     "com.apple.mobilesms",
     "com.apple.mail",
     "com.tinyspeck.slackmacgap",
+    // The same apps on Windows, which names an app by its executable's file
+    // name, lowercased (`crates/capture/src/win/mod.rs`'s `app_identity`),
+    // where macOS uses a bundle ID.
+    // Browsers
+    "chrome.exe",
+    "brave.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "vivaldi.exe",
+    "helium.exe",
+    "opera.exe",
+    "zen.exe",
+    // Terminals
+    "windowsterminal.exe",
+    "openconsole.exe",
+    "conhost.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "mintty.exe",
+    "alacritty.exe",
+    "wezterm-gui.exe",
+    "ghostty.exe",
+    // Slack
+    "slack.exe",
 ];
 
 /// Whether `bundle_id` is, falls under or covers a general-purpose app (a rule for `com.apple`
@@ -270,12 +302,14 @@ pub fn executable_of(pid: i32) -> Option<PathBuf> {
 
 // MARK: Rule offers
 
-/// What a rule would cover: a site (a URL's origin) or an app (a bundle ID).
+/// What a rule would cover: a site (a URL's origin), an app (a bundle ID), or a terminal working
+/// in a folder (its project's folder).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RuleKind {
     Site,
     App,
+    Terminal,
 }
 
 impl RuleKind {
@@ -283,8 +317,31 @@ impl RuleKind {
         match self {
             Self::Site => "sites",
             Self::App => "apps",
+            Self::Terminal => "terminals",
         }
     }
+}
+
+/// Whether a terminal rule may key on `folder`: an absolute folder other than the home folder
+/// or `/`, where a terminal opens before it's about anything.
+pub fn is_terminal_folder(folder: &Path) -> bool {
+    folder.is_absolute() && !super::smart::is_home_or_root(folder)
+}
+
+/// The `routing.terminals` rule covering a terminal working in `folder`, the longest key first:
+/// its key and target.
+pub fn terminal_rule(folder: &Path, terminals: &[(String, PathBuf)]) -> Option<(String, PathBuf)> {
+    if !is_terminal_folder(folder) {
+        return None;
+    }
+    terminals
+        .iter()
+        .filter(|(key, _)| {
+            let key = Path::new(key.trim());
+            is_terminal_folder(key) && folder.starts_with(key)
+        })
+        .max_by_key(|(key, _)| key.trim().len())
+        .cloned()
 }
 
 /// A rule Scrawl offers once two picks agree: the route result's `offer_rule`.
@@ -292,35 +349,28 @@ impl RuleKind {
 pub struct OfferRule {
     pub kind: RuleKind,
     pub key: String,
-    pub folder: String,
+    /// The session the picks agreed on.
+    #[serde(alias = "folder")]
+    pub target: String,
 }
 
-/// The rule key a pick teaches: the tab's origin (never a loopback one), else the app's bundle
-/// ID (never a general-purpose app's).
-pub fn rule_key(url: Option<&str>, bundle_id: Option<&str>) -> Option<(RuleKind, String)> {
+/// The rule key a pick teaches: the tab's origin (never a loopback one), else the captured
+/// terminal's folder (never the home folder or `/`), else the app's bundle ID (never a
+/// general-purpose app's).
+pub fn rule_key(
+    url: Option<&str>,
+    terminal: Option<&Path>,
+    bundle_id: Option<&str>,
+) -> Option<(RuleKind, String)> {
     if let Some(parsed) = url.and_then(super::parse_url) {
         // A dev server's port already says where it goes, and the next one gets another port.
         return (!parsed.is_loopback()).then(|| (RuleKind::Site, parsed.origin()));
     }
+    if let Some(folder) = terminal.filter(|folder| is_terminal_folder(folder)) {
+        return Some((RuleKind::Terminal, folder.display().to_string()));
+    }
     let id = bundle_id.map(str::trim).filter(|id| !id.is_empty())?;
     (!is_general_app(id)).then(|| (RuleKind::App, id.to_owned()))
-}
-
-/// The folder a rule for `candidate` would name: its repository's main checkout, else its
-/// project. Never the home folder.
-pub fn rule_folder(candidate: &Candidate) -> Option<PathBuf> {
-    match (&candidate.repo, &candidate.directory) {
-        (Some(repo), _) => Some(repo.clone()).filter(|f| !super::smart::is_home_or_root(f)),
-        (None, Some(dir)) => rule_folder_of(dir),
-        (None, None) => None,
-    }
-}
-
-/// [`rule_folder`] for a session folder alone.
-pub fn rule_folder_of(dir: &Path) -> Option<PathBuf> {
-    let folder = super::look::folder_of(dir);
-    let folder = folder.repo.unwrap_or(folder.root);
-    (!super::smart::is_home_or_root(&folder)).then_some(folder)
 }
 
 /// Picks counted per key, in `learned.json`.
@@ -332,33 +382,36 @@ struct Learned {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct Picks {
-    folder: String,
+    #[serde(alias = "folder")]
+    target: String,
     count: u32,
 }
 
 /// Picks that must agree before a rule is offered.
 const AGREEING: u32 = 2;
 
-/// A pick [`learn`] counted (`learned.json`'s key and folder), so an undo can take it back.
+/// A pick [`learn`] counted (`learned.json`'s key and session), so an undo can take it back.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counted {
     pub key: String,
-    pub folder: String,
+    #[serde(alias = "folder")]
+    pub target: String,
 }
 
-/// Counts a pick of `folder` for `key` in `file` and returns the rule to offer once
-/// [`AGREEING`] picks in a row agree. Nothing is offered for a key that already has a rule
+/// Counts a pick of `session` for `key` in `file` and returns the rule to offer once
+/// [`AGREEING`] picks in a row agree. Picks count per session, never per repository: a
+/// worktree's session and its main checkout's are different picks. Nothing is offered for a key that already has a rule
 /// (`ruled`) or that Kit refused (`refused`).
 #[cfg(test)]
 pub fn learn(
     file: &Path,
     kind: RuleKind,
     key: &str,
-    folder: &Path,
+    session: &str,
     refused: &[String],
     ruled: bool,
 ) -> Result<Option<OfferRule>> {
-    Ok(learn_counted(file, kind, key, folder, refused, ruled)?.1)
+    Ok(learn_counted(file, kind, key, session, refused, ruled)?.1)
 }
 
 /// [`learn`], also saying what it counted.
@@ -366,7 +419,7 @@ pub fn learn_counted(
     file: &Path,
     kind: RuleKind,
     key: &str,
-    folder: &Path,
+    session: &str,
     refused: &[String],
     ruled: bool,
 ) -> Result<(Option<Counted>, Option<OfferRule>)> {
@@ -380,23 +433,23 @@ pub fn learn_counted(
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    let folder = folder.display().to_string();
+    let target = session.trim().to_owned();
     let counted = Counted {
         key: format!("{}:{key}", config_kind(kind)),
-        folder: folder.clone(),
+        target: target.clone(),
     };
     let entry = learned
         .picks
         .entry(counted.key.clone())
         .or_insert_with(|| Picks {
-            folder: folder.clone(),
+            target: target.clone(),
             count: 0,
         });
-    if entry.folder == folder {
+    if entry.target == target {
         entry.count += 1;
     } else {
         *entry = Picks {
-            folder: folder.clone(),
+            target: target.clone(),
             count: 1,
         };
     }
@@ -405,7 +458,7 @@ pub fn learn_counted(
     let offer = (count >= AGREEING).then(|| OfferRule {
         kind,
         key: key.to_owned(),
-        folder,
+        target,
     });
     Ok((Some(counted), offer))
 }
@@ -426,7 +479,7 @@ fn write_learned(file: &Path, learned: &Learned) -> Result<()> {
 }
 
 /// Takes back a pick an undone send counted: one fewer for its key, while the key still
-/// points at the same folder. Whether it changed anything.
+/// points at the same session. Whether it changed anything.
 pub fn unlearn(file: &Path, counted: &Counted) -> Result<bool> {
     let Some(mut learned) = std::fs::read(file)
         .ok()
@@ -437,7 +490,7 @@ pub fn unlearn(file: &Path, counted: &Counted) -> Result<bool> {
     let Some(entry) = learned.picks.get_mut(&counted.key) else {
         return Ok(false);
     };
-    if entry.folder != counted.folder || entry.count == 0 {
+    if entry.target != counted.target || entry.count == 0 {
         return Ok(false);
     }
     entry.count -= 1;
@@ -460,6 +513,7 @@ fn config_kind(kind: RuleKind) -> &'static str {
     match kind {
         RuleKind::Site => "site",
         RuleKind::App => "app",
+        RuleKind::Terminal => "terminal",
     }
 }
 
@@ -468,34 +522,38 @@ pub fn learned_file() -> Option<PathBuf> {
     crate::env::get().dirs.learned.clone()
 }
 
-/// Whether config already has a rule for `key`.
+/// Whether config already has a rule for `key` (for a terminal, one covering its folder).
 pub fn has_rule(kind: RuleKind, key: &str) -> bool {
     let config = &crate::env::get().config;
     let rules = match kind {
         RuleKind::Site => config.site_rules(),
         RuleKind::App => config.app_rules(),
+        RuleKind::Terminal => {
+            return terminal_rule(Path::new(key.trim()), &config.terminal_rules()).is_some();
+        }
     };
     rules
         .iter()
         .any(|(k, _)| k.trim().eq_ignore_ascii_case(key.trim()))
 }
 
-/// Counts a pick of `folder` (a [`rule_folder`]) for `url` or `bundle_id` in the learned file,
-/// with config's refusals and rules: what it counted, and the rule to offer, when there is one.
-/// Errors are logged.
+/// Counts a pick of `session` for `url`, the `terminal`'s folder or `bundle_id` in the learned
+/// file, with config's refusals and rules: what it counted, and the rule to offer, when there is
+/// one. Errors are logged.
 pub fn learn_pick(
     url: Option<&str>,
+    terminal: Option<&Path>,
     bundle_id: Option<&str>,
-    folder: &Path,
+    session: &str,
 ) -> (Option<Counted>, Option<OfferRule>) {
-    let Some((kind, key)) = rule_key(url, bundle_id) else {
+    let Some((kind, key)) = rule_key(url, terminal, bundle_id) else {
         return (None, None);
     };
     let Some(file) = learned_file() else {
         return (None, None);
     };
     let refused = crate::env::get().config.refused_rules.clone();
-    match learn_counted(&file, kind, &key, folder, &refused, has_rule(kind, &key)) {
+    match learn_counted(&file, kind, &key, session, &refused, has_rule(kind, &key)) {
         Ok((counted, offer)) => {
             if let Some(offer) = &offer {
                 crate::env::log(format!(
@@ -515,8 +573,9 @@ pub fn learn_pick(
 // MARK: Writing rules
 
 /// A rule's key and target, checked: an app rule needs a bundle ID that isn't a
-/// general-purpose app's, and a folder (other than `~/…`) is made absolute against the working
-/// directory and must exist. A `ses_` ID stays as it is.
+/// general-purpose app's, a terminal rule an absolute folder that isn't the home folder or `/`,
+/// and a folder target (other than `~/…`) is made absolute against the working directory and
+/// must exist. A `ses_` ID stays as it is.
 pub fn rule_target(kind: RuleKind, key: &str, target: &str) -> Result<(String, String)> {
     let key = key.trim();
     let target = target.trim();
@@ -529,6 +588,16 @@ pub fn rule_target(kind: RuleKind, key: &str, target: &str) -> Result<(String, S
         );
         if is_general_app(key) {
             bail!("{key} is a general-purpose app; its captures are about anything, so no rule")
+        }
+    }
+    if kind == RuleKind::Terminal {
+        let folder = match key.strip_prefix("~/") {
+            Some(rest) => crate::user_dirs::home_dir().unwrap_or_default().join(rest),
+            None => PathBuf::from(key),
+        };
+        ensure!(folder.is_absolute(), "{key:?} isn't a folder");
+        if !is_terminal_folder(&folder) {
+            bail!("a terminal opens in {key} before it's about anything, so no rule")
         }
     }
     let target = if target.starts_with("ses_") || target.starts_with('~') {
@@ -666,6 +735,7 @@ mod tests {
             Source::Named,
             Source::Rule,
             Source::AppRule,
+            Source::TerminalRule,
             Source::Page,
             Source::Port,
             Source::Publisher,
@@ -719,8 +789,19 @@ mod tests {
         ] {
             assert!(is_general_app(id), "{id}");
         }
+        // Windows names apps by executable file name.
+        for id in [
+            "chrome.exe",
+            "msedge.exe",
+            "windowsterminal.exe",
+            "ghostty.exe",
+            "slack.exe",
+        ] {
+            assert!(is_general_app(id), "{id}");
+        }
         assert!(!is_general_app("com.example.mytool"));
         assert!(!is_general_app("com.apple.safarix"));
+        assert!(!is_general_app("code.exe"));
         let apps = vec![
             ("com.example".to_owned(), PathBuf::from("/code/example")),
             ("com.example.tool".to_owned(), PathBuf::from("/code/tool")),
@@ -775,32 +856,34 @@ mod tests {
     fn the_second_agreeing_pick_offers_a_rule() {
         let base = temp("learn");
         let file = base.join("learned.json");
-        let folder = Path::new("/code/board");
+        let session = "ses_board";
         let site = "https://board.example.com";
-        let learn = |folder: &Path, refused: &[String], ruled: bool| {
-            learn(&file, RuleKind::Site, site, folder, refused, ruled).unwrap()
+        let learn = |session: &str, refused: &[String], ruled: bool| {
+            learn(&file, RuleKind::Site, site, session, refused, ruled).unwrap()
         };
-        assert_eq!(learn(folder, &[], false), None);
-        let offer = learn(folder, &[], false).unwrap();
+        assert_eq!(learn(session, &[], false), None);
+        let offer = learn(session, &[], false).unwrap();
         assert_eq!(
             serde_json::to_value(&offer).unwrap(),
-            json!({"kind": "site", "key": site, "folder": "/code/board"})
+            json!({"kind": "site", "key": site, "target": "ses_board"})
         );
-        // A different folder starts over.
-        assert_eq!(learn(Path::new("/code/other"), &[], false), None);
-        assert_eq!(
-            learn(Path::new("/code/other"), &[], false).unwrap().folder,
-            "/code/other"
-        );
+        // A different session starts over.
+        assert_eq!(learn("ses_other", &[], false), None);
+        assert_eq!(learn("ses_other", &[], false).unwrap().target, "ses_other");
         // Refused or already a rule: never offered.
-        assert_eq!(
-            learn(Path::new("/code/other"), &[site.to_owned()], false),
-            None
-        );
-        assert_eq!(learn(Path::new("/code/other"), &[], true), None);
+        assert_eq!(learn("ses_other", &[site.to_owned()], false), None);
+        assert_eq!(learn("ses_other", &[], true), None);
         // General-purpose apps are never learned.
         assert_eq!(
-            super::learn(&file, RuleKind::App, "com.apple.finder", folder, &[], false).unwrap(),
+            super::learn(
+                &file,
+                RuleKind::App,
+                "com.apple.finder",
+                session,
+                &[],
+                false
+            )
+            .unwrap(),
             None
         );
         let _ = std::fs::remove_dir_all(&base);
@@ -810,10 +893,10 @@ mod tests {
     fn an_undone_send_takes_its_pick_back() {
         let base = temp("unlearn");
         let file = base.join("learned.json");
-        let folder = Path::new("/code/board");
+        let session = "ses_board";
         let site = "https://board.example.com";
         let (counted, offer) =
-            learn_counted(&file, RuleKind::Site, site, folder, &[], false).unwrap();
+            learn_counted(&file, RuleKind::Site, site, session, &[], false).unwrap();
         assert_eq!(offer, None);
         let counted = counted.unwrap();
         assert_eq!(counted.key, format!("site:{site}"));
@@ -824,42 +907,67 @@ mod tests {
         );
         // So the next pick is the first again, not the second.
         assert_eq!(
-            learn(&file, RuleKind::Site, site, folder, &[], false).unwrap(),
+            learn(&file, RuleKind::Site, site, session, &[], false).unwrap(),
             None
         );
         // A key since pointed elsewhere is left alone.
-        learn(
-            &file,
-            RuleKind::Site,
-            site,
-            Path::new("/code/other"),
-            &[],
-            false,
-        )
-        .unwrap();
+        learn(&file, RuleKind::Site, site, "ses_other", &[], false).unwrap();
         assert!(!unlearn(&file, &counted).unwrap());
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn rule_keys_are_a_tabs_origin_or_a_specific_app() {
+    fn rule_keys_are_a_tabs_origin_a_terminals_folder_or_a_specific_app() {
         assert_eq!(
             rule_key(
                 Some("https://board.example.com/x/y?z=1"),
+                None,
                 Some("com.brave.Browser")
             ),
             Some((RuleKind::Site, "https://board.example.com".to_owned()))
         );
         assert_eq!(
-            rule_key(None, Some("com.example.tool")),
+            rule_key(None, None, Some("com.example.tool")),
             Some((RuleKind::App, "com.example.tool".to_owned()))
         );
-        assert_eq!(rule_key(None, Some("com.mitchellh.ghostty")), None);
-        let home = dirs::home_dir().unwrap();
-        let mut c = candidate("ses_h", &home.display().to_string());
-        assert_eq!(rule_folder(&c), None, "never the home folder");
-        c.repo = Some(PathBuf::from("/code/main"));
-        assert_eq!(rule_folder(&c), Some(PathBuf::from("/code/main")));
+        assert_eq!(rule_key(None, None, Some("com.mitchellh.ghostty")), None);
+        // A terminal's folder makes the rule, never Ghostty as a whole.
+        assert_eq!(
+            rule_key(
+                None,
+                Some(Path::new("/code/hex")),
+                Some("com.mitchellh.ghostty")
+            ),
+            Some((RuleKind::Terminal, "/code/hex".to_owned()))
+        );
+        // A terminal in the home folder or `/` says nothing yet.
+        let home = crate::user_dirs::home_dir().unwrap();
+        for folder in [home.as_path(), Path::new("/")] {
+            assert_eq!(
+                rule_key(None, Some(folder), Some("com.mitchellh.ghostty")),
+                None,
+                "{folder:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_terminal_rule_covers_its_folder_and_below() {
+        let rules = vec![
+            ("/code".to_owned(), PathBuf::from("ses_code")),
+            ("/code/hex".to_owned(), PathBuf::from("ses_hex")),
+            ("/".to_owned(), PathBuf::from("ses_root")),
+        ];
+        let rule = |folder: &str| terminal_rule(Path::new(folder), &rules).map(|(k, _)| k);
+        assert_eq!(rule("/code/hex/src").as_deref(), Some("/code/hex"));
+        assert_eq!(rule("/code/hex").as_deref(), Some("/code/hex"));
+        assert_eq!(rule("/code/hexagon").as_deref(), Some("/code"));
+        assert_eq!(rule("/elsewhere"), None, "never the rule for /");
+        let home = crate::user_dirs::home_dir().unwrap();
+        assert!(rule_target(RuleKind::Terminal, "/code/hex", "ses_hex").is_ok());
+        assert!(rule_target(RuleKind::Terminal, &home.display().to_string(), "ses_hex").is_err());
+        assert!(rule_target(RuleKind::Terminal, "/", "ses_hex").is_err());
+        assert!(rule_target(RuleKind::Terminal, "code/hex", "ses_hex").is_err());
     }
 
     #[test]

@@ -847,7 +847,7 @@ fn key_files_are_private_and_keys_never_serialize_into_connection_settings() {
 
 #[test]
 fn ocr_context_sends_text_never_image_bytes_and_preserves_custom_instructions() {
-    use crate::linux_context::{CaptureContext, ScreenContextMode};
+    use crate::linux::provider_context::{CaptureContext, ScreenContextMode};
     use crate::linux_pipeline::{CleanupBackend, PipelineSettings};
     let (connection, request, worker) = server(
         json!({"choices":[{"finish_reason":"stop","message":{"content":"Is this API correct?"}}]})
@@ -1035,7 +1035,7 @@ fn upload_sequence(
 
 #[test]
 fn incomplete_stream_falls_back_to_batch_then_cleanup_uses_retained_context() {
-    use crate::linux_context::{CaptureContext, ContextSettings, ScreenContextMode};
+    use crate::linux::provider_context::{CaptureContext, ContextSettings, ScreenContextMode};
     use crate::linux_last_dictation::{LastDictation, Retry};
     use crate::linux_pipeline::{CleanupBackend, PipelineMode, PipelineSettings};
     let (connection, worker) = upload_sequence(vec![

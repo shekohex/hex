@@ -42,10 +42,11 @@ const AREA_EDGE: f32 = 0.5;
 const REACH: f32 = 8192.0;
 /// The target moving to the next window, growing, or closing.
 const MOVE: Spring = Spring::new(0.24, 0.0);
-const FADE: Spring = Spring::new(0.20, 0.0);
+pub(super) const FADE: Spring = Spring::new(0.20, 0.0);
 const BADGE_H: f32 = 22.0;
 const BADGE_PX: f32 = 8.0;
-const BADGE_GAP: f32 = 8.0;
+/// Clear of the crosshair's arms.
+const POINTER_GAP: f32 = 14.0;
 const BADGE_MARGIN: f32 = 8.0;
 const BADGE_MAX: f32 = 480.0;
 const BADGE_TEXT: TextStyle = TextStyle::new(12.0, 530.0).features("'tnum' 1");
@@ -58,8 +59,10 @@ pub(crate) const FULL_SCREEN: &str = "Full screen · Click to record";
 const HIDE_AFTER_S: f64 = 0.35;
 /// A pick that started no capture this long after shows the picker again.
 const RETRY_AFTER_S: f64 = 2.0;
-/// How often the open picker looks for the pointer on another display.
-const DISPLAY_EVERY: Duration = Duration::from_millis(100);
+/// How often the open picker looks for the pointer on another display. The
+/// capsule, pinned to a measured screen, re-reads it on the same cadence so
+/// the two cross displays together.
+pub(super) const DISPLAY_EVERY: Duration = Duration::from_millis(100);
 
 // ─── Geometry ────────────────────────────────────────────────────────────────
 
@@ -74,7 +77,8 @@ pub(crate) struct Window {
 impl Window {
     fn from_target(target: &scrawl_capture::model::TargetInfo) -> Option<Self> {
         let f = target.frame;
-        let frame = [f.x, f.y, f.width, f.height].map(|v| v as f32);
+        let scale = crate::capture_host::pixels_per_point();
+        let frame = [f.x, f.y, f.width, f.height].map(|v| (v / scale) as f32);
         Some(Self {
             id: target.window_id?,
             label: window_label(target.app.as_deref(), target.window_title.as_deref(), frame),
@@ -139,11 +143,13 @@ fn clip_rect([x, y, w, h]: [f32; 4], [sw, sh]: [f32; 2]) -> [f32; 4] {
     ]
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Anchor {
-    /// Just outside the bottom-right corner (an area), flipping above or
-    /// inside near the display's edges.
-    BelowTrailing,
+    /// Beside the pointer at one of the area's corners, on the outside of
+    /// the area (away from where the drag began), as CleanShot's readout
+    /// sits by its crosshair; it flips to the other side at the display's
+    /// edges.
+    Pointer([f32; 2]),
     /// Centred on the target.
     Center,
 }
@@ -156,17 +162,28 @@ fn place_badge(
     anchor: Anchor,
 ) -> [f32; 2] {
     let (bx, by) = match anchor {
-        Anchor::BelowTrailing => {
-            let below = y + h + BADGE_GAP;
-            let above = y - BADGE_GAP - bh;
-            let by = if below + bh <= sh - BADGE_MARGIN {
-                below
-            } else if above >= BADGE_MARGIN {
-                above
+        Anchor::Pointer([px, py]) => {
+            let [px, py] = [px.clamp(x, x + w), py.clamp(y, y + h)];
+            let after_x = px + POINTER_GAP;
+            let before_x = px - POINTER_GAP - bw;
+            let after_y = py + POINTER_GAP;
+            let before_y = py - POINTER_GAP - bh;
+            let fits_x = |bx: f32| bx >= BADGE_MARGIN && bx + bw <= sw - BADGE_MARGIN;
+            let fits_y = |by: f32| by >= BADGE_MARGIN && by + bh <= sh - BADGE_MARGIN;
+            let (first_x, second_x) = if px >= x + w * 0.5 {
+                (after_x, before_x)
             } else {
-                y + h - BADGE_GAP - bh
+                (before_x, after_x)
             };
-            (x + w - bw, by)
+            let (first_y, second_y) = if py >= y + h * 0.5 {
+                (after_y, before_y)
+            } else {
+                (before_y, after_y)
+            };
+            (
+                if fits_x(first_x) { first_x } else { second_x },
+                if fits_y(first_y) { first_y } else { second_y },
+            )
         }
         Anchor::Center => (x + (w - bw) / 2.0, y + (h - bh) / 2.0),
     };
@@ -273,7 +290,7 @@ impl Aim {
     /// with no drag.
     pub(crate) fn target(&self) -> Option<CaptureTarget> {
         let at = self.global(self.pointer.unwrap_or([0.0, 0.0]));
-        match self.mode {
+        let target = match self.mode {
             Mode::Window => {
                 self.windows.as_ref()?;
                 Some(match self.hovered() {
@@ -289,15 +306,18 @@ impl Aim {
                 })
             }
             Mode::Screen | Mode::Iphone => Some(CaptureTarget::Display { at }),
-        }
+        };
+        target.map(in_engine_units)
     }
 
     /// What the capture shortcut records: what a click would, else (an
     /// area not yet dragged) the display, as Scrawl's shortcut does.
     pub(crate) fn shortcut(&self) -> Option<CaptureTarget> {
         self.target().or_else(|| {
-            (self.mode == Mode::Area).then(|| CaptureTarget::Display {
-                at: self.global(self.pointer.unwrap_or([0.0, 0.0])),
+            (self.mode == Mode::Area).then(|| {
+                in_engine_units(CaptureTarget::Display {
+                    at: self.global(self.pointer.unwrap_or([0.0, 0.0])),
+                })
             })
         })
     }
@@ -305,7 +325,13 @@ impl Aim {
 
 impl Scene {
     /// What shows for `aim`; an empty target closes onto `rest`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn at(aim: &Aim, rest: [f32; 2]) -> Self {
+        Self::labelled(aim, rest, FULL_SCREEN)
+    }
+
+    /// [`Self::at`], labelling the whole display `screen`.
+    fn labelled(aim: &Aim, rest: [f32; 2], screen_label: &str) -> Self {
         let size = aim.size();
         let empty = [rest[0], rest[1], 0.0, 0.0];
         let screen = || (Kind::Screen, [0.0, 0.0, size[0], size[1]]);
@@ -328,16 +354,16 @@ impl Scene {
             Kind::None => None,
             Kind::Window => aim.hovered().map(|w| w.label.clone()),
             Kind::Area => Some(size_label(target[2], target[3])),
-            Kind::Screen => Some(FULL_SCREEN.to_owned()),
+            Kind::Screen => Some(screen_label.to_owned()),
         };
         let badge = label.map(|label| {
             let max = (size[0] - 2.0 * (BADGE_MARGIN + BADGE_PX) - 2.0).min(BADGE_MAX);
             let text = ellipsize(&label, BADGE_TEXT, max);
             let w = measure(&text, BADGE_TEXT).ceil() + 2.0 * BADGE_PX;
-            let anchor = if kind == Kind::Area {
-                Anchor::BelowTrailing
-            } else {
-                Anchor::Center
+            // An area is drawn only while a drag has a pointer.
+            let anchor = match aim.pointer {
+                Some(pointer) if kind == Kind::Area => Anchor::Pointer(pointer),
+                _ => Anchor::Center,
             };
             let [x, y] = place_badge(target, [w, BADGE_H], size, anchor);
             Badge {
@@ -365,6 +391,49 @@ impl Scene {
 
 // ─── The overlay ─────────────────────────────────────────────────────────────
 
+/// The picker's visibility, enter/leave, and pick-handoff lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lifecycle {
+    /// Hidden: overlay is down, scene is off.
+    Closed,
+    /// Committed the hidden pose on a (new) display; fades in next poll
+    /// (overlay is up, scene is off).
+    Opening,
+    /// Visible and taking pointer/drag input (overlay is up, scene is on).
+    Open,
+    /// A target was picked at `at`; waiting `hold` polls before starting the
+    /// fade-out so the drag's instant commit does not land the fade at once
+    /// (overlay is up, scene is still on, pointer input disabled).
+    PickedHold { at: f64, hold: u8 },
+    /// A target was picked at `at`; scene is off and fading out since
+    /// `off_since` before hiding the overlay.
+    PickedFade { at: f64, off_since: f64 },
+    /// A target was picked at `at`; overlay is hidden, waiting up to
+    /// [`RETRY_AFTER_S`] to reopen if no capture starts.
+    PickedHidden { at: f64 },
+    /// Dismissed; fading out since `since` before hiding the overlay.
+    Closing { since: f64 },
+}
+
+impl Lifecycle {
+    fn overlay_up(self) -> bool {
+        !matches!(self, Self::Closed | Self::PickedHidden { .. })
+    }
+
+    fn is_picked(self) -> bool {
+        matches!(
+            self,
+            Self::PickedHold { .. } | Self::PickedFade { .. } | Self::PickedHidden { .. }
+        )
+    }
+
+    /// Whether the picker still holds its current mode (so the same `want`
+    /// does not re-open it).
+    fn keeps_mode(self) -> bool {
+        !matches!(self, Self::Closed | Self::Closing { .. })
+    }
+}
+
 /// The picker overlay's state.
 pub(crate) struct PickerState {
     /// What the capsule picks; `None` closes the picker.
@@ -380,15 +449,8 @@ pub(crate) struct PickerState {
     /// instant commits move it.
     badge: Badge,
     badge_alpha: Live<f32>,
-    /// Committed the hidden pose on the new display; fades in next poll.
-    opening: bool,
-    /// Animation seconds a pick hid the picker at.
-    picked: Option<f64>,
-    /// Polls until a pick's fade starts: never in the commit of the drag
-    /// that made it, whose instant moves would land the fade at once.
-    fading_in: u8,
-    /// Animation seconds the scene went off at, until the overlay hides.
-    off_since: Option<f64>,
+    /// Enter, active, pick-handoff, and exit lifecycle.
+    lifecycle: Lifecycle,
     /// When it last looked for the pointer on another display.
     looked: f64,
     now: f64,
@@ -398,10 +460,11 @@ pub(crate) struct PickerState {
     shortcut: Arc<Mutex<Option<CaptureTarget>>>,
     act: Option<super::Act>,
     overlay: Option<OverlayHandle<PickerState>>,
-    shown: bool,
     /// Draws a plain desktop with its windows under the picker (stills and
     /// clips).
     backdrop: bool,
+    /// The whole display's badge.
+    screen_label: &'static str,
 }
 
 impl PickerState {
@@ -414,18 +477,15 @@ impl PickerState {
             camera: Live::new([0.0, 0.0]),
             badge: Badge::empty([720.0, 450.0]),
             badge_alpha: Live::new(0.0),
-            opening: false,
-            picked: None,
-            fading_in: 0,
-            off_since: Some(f64::NEG_INFINITY),
+            lifecycle: Lifecycle::Closed,
             looked: f64::NEG_INFINITY,
             now: 0.0,
             loads: 0,
             shortcut: Arc::default(),
             act: None,
             overlay: None,
-            shown: false,
             backdrop: false,
+            screen_label: FULL_SCREEN,
         }
     }
 
@@ -441,7 +501,11 @@ impl PickerState {
         state.backdrop = true;
         state.restage();
         state.scene.on = on;
-        state.off_since = (!on).then_some(f64::NEG_INFINITY);
+        state.lifecycle = if on {
+            Lifecycle::Open
+        } else {
+            Lifecycle::Closed
+        };
         if let Some([x, y]) = state.aim.as_ref().and_then(|aim| aim.pointer) {
             state.camera.set([x - CAMERA * 0.5, y - CAMERA * 0.5]);
         }
@@ -475,11 +539,11 @@ impl PickerState {
             return false;
         };
         *self.shortcut.lock().unwrap_or_else(|e| e.into_inner()) = aim.shortcut();
-        let mut scene = Scene::at(aim, self.rest);
+        let mut scene = Scene::labelled(aim, self.rest, self.screen_label);
         if scene.kind == Kind::None && self.scene.kind != Kind::None {
             // The target closes onto the pointer, and grows from it next.
             self.rest = aim.pointer.unwrap_or(self.rest);
-            scene = Scene::at(aim, self.rest);
+            scene = Scene::labelled(aim, self.rest, self.screen_label);
         }
         scene.on = self.scene.on;
         match &scene.badge {
@@ -502,7 +566,7 @@ impl PickerState {
     pub(crate) fn moved(&mut self, at: [f32; 2], tx: &mut Tx) {
         self.camera
             .set([at[0] - CAMERA * 0.5, at[1] - CAMERA * 0.5]);
-        let Some(aim) = self.aim.as_mut().filter(|_| self.picked.is_none()) else {
+        let Some(aim) = self.aim.as_mut().filter(|_| !self.lifecycle.is_picked()) else {
             tx.live_only();
             return;
         };
@@ -521,7 +585,7 @@ impl PickerState {
 
     /// A press, drag, or release on the picker.
     pub(crate) fn dragged(&mut self, phase: Phase, at: [f32; 2], cancelled: bool, tx: &mut Tx) {
-        if self.picked.is_some() || !self.scene.on {
+        if self.lifecycle != Lifecycle::Open {
             return;
         }
         let Some(aim) = &mut self.aim else {
@@ -575,8 +639,10 @@ impl PickerState {
 
     fn picked(&mut self) {
         *self.shortcut.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        self.picked = Some(self.now);
-        self.fading_in = 2;
+        self.lifecycle = Lifecycle::PickedHold {
+            at: self.now,
+            hold: 2,
+        };
         if let Some(overlay) = &self.overlay {
             overlay.set_input(OverlayInput::None);
         }
@@ -624,8 +690,7 @@ impl PickerState {
         // next poll.
         self.scene.on = false;
         self.restage();
-        self.opening = true;
-        self.off_since = None;
+        self.lifecycle = Lifecycle::Opening;
         tx.instant();
         tx.wake_after(Duration::ZERO);
         true
@@ -671,7 +736,7 @@ impl PickerState {
             .aim
             .as_ref()
             .map(|aim| aim.mode)
-            .filter(|_| self.off_since.is_none() || self.opening || self.picked.is_some());
+            .filter(|_| self.lifecycle.keeps_mode());
         if want == have {
             return false;
         }
@@ -679,9 +744,16 @@ impl PickerState {
             Some(Mode::Iphone) | None => {
                 *self.shortcut.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 self.scene.on = false;
-                self.fading_in = 0;
-                self.opening = false;
-                self.picked = None;
+                self.lifecycle = match self.lifecycle {
+                    Lifecycle::Closed | Lifecycle::PickedHidden { .. } => Lifecycle::Closed,
+                    Lifecycle::PickedFade { off_since, .. } => {
+                        Lifecycle::Closing { since: off_since }
+                    }
+                    Lifecycle::Closing { since } => Lifecycle::Closing { since },
+                    Lifecycle::Opening | Lifecycle::Open | Lifecycle::PickedHold { .. } => {
+                        Lifecycle::Closing { since: self.now }
+                    }
+                };
                 if let Some(aim) = &mut self.aim {
                     aim.drag = None;
                 }
@@ -689,8 +761,6 @@ impl PickerState {
                 true
             }
             Some(mode) => {
-                self.picked = None;
-                self.fading_in = 0;
                 if let Some(overlay) = &self.overlay {
                     overlay.set_input(OverlayInput::All);
                 }
@@ -701,7 +771,12 @@ impl PickerState {
                     }
                     self.load_windows();
                 }
-                if have.is_none() {
+                let needs_open = have.is_none()
+                    || matches!(
+                        self.lifecycle,
+                        Lifecycle::PickedFade { .. } | Lifecycle::PickedHidden { .. }
+                    );
+                if needs_open {
                     if self.overlay.is_some() {
                         self.aim = None;
                         self.place(mode, tx);
@@ -711,12 +786,14 @@ impl PickerState {
                         aim.drag = None;
                         self.scene.on = false;
                         self.restage();
-                        self.opening = true;
-                        self.off_since = None;
+                        self.lifecycle = Lifecycle::Opening;
                         tx.instant();
                         tx.wake_after(Duration::ZERO);
                     }
                     return true;
+                }
+                if matches!(self.lifecycle, Lifecycle::PickedHold { .. }) {
+                    self.lifecycle = Lifecycle::Open;
                 }
                 if let Some(aim) = &mut self.aim {
                     aim.mode = mode;
@@ -730,49 +807,78 @@ impl PickerState {
     }
 }
 
-/// The global frame of the display under the pointer, and the pointer.
+/// The global frame of the display under the pointer, and the pointer, in
+/// the overlay's points.
 fn pointer_display() -> Option<([f32; 4], [f32; 2])> {
     use scrawl_capture::screens;
     let pointer = screens::pointer()?;
     let displays = screens::displays();
     let display = &displays[screens::index_at(&displays, pointer)?];
-    Some((display.frame.map(|v| v as f32), pointer.map(|v| v as f32)))
+    let scale = crate::capture_host::pixels_per_point();
+    Some((
+        display.frame.map(|v| (v / scale) as f32),
+        pointer.map(|v| (v / scale) as f32),
+    ))
+}
+
+/// `target`, picked in the overlay's points, in the engine's units.
+fn in_engine_units(target: CaptureTarget) -> CaptureTarget {
+    let scale = crate::capture_host::pixels_per_point();
+    match target {
+        CaptureTarget::Display { at } => CaptureTarget::Display {
+            at: at.map(|v| v * scale),
+        },
+        CaptureTarget::Area { rect } => CaptureTarget::Area {
+            rect: rect.map(|v| v * scale),
+        },
+        target => target,
+    }
 }
 
 pub(crate) fn poll(s: &mut PickerState, now: f64, tx: &mut Tx) -> bool {
     s.now = now;
+    let was_shown = s.lifecycle.overlay_up();
     let mut changed = s.follow(tx);
-    if s.opening && !changed {
-        // The hidden pose is on screen: fade in from it.
-        s.opening = false;
-        s.scene.on = true;
-        changed = true;
-    }
-    if s.fading_in > 0 {
-        s.fading_in -= 1;
-        if s.fading_in == 0 {
-            s.scene.on = false;
+    match s.lifecycle {
+        Lifecycle::Opening if !changed => {
+            // The hidden pose is on screen: fade in from it.
+            s.lifecycle = Lifecycle::Open;
+            s.scene.on = true;
             changed = true;
-        } else {
-            tx.wake_after(Duration::ZERO);
         }
+        Lifecycle::PickedHold { at, hold } => {
+            let next = hold.saturating_sub(1);
+            if next == 0 {
+                s.lifecycle = Lifecycle::PickedFade { at, off_since: now };
+                s.scene.on = false;
+                changed = true;
+            } else {
+                s.lifecycle = Lifecycle::PickedHold { at, hold: next };
+                tx.wake_after(Duration::ZERO);
+            }
+        }
+        _ => {}
     }
-    if let Some(at) = s.picked
-        && s.aim.is_some()
-        && now - at >= RETRY_AFTER_S
-    {
-        s.picked = None;
-        s.scene.on = true;
-        if let Some(overlay) = &s.overlay {
-            overlay.set_input(OverlayInput::All);
+    match s.lifecycle {
+        Lifecycle::PickedHold { at, .. }
+        | Lifecycle::PickedFade { at, .. }
+        | Lifecycle::PickedHidden { at } => {
+            if s.aim.is_some() && now - at >= RETRY_AFTER_S {
+                s.lifecycle = Lifecycle::Open;
+                s.scene.on = true;
+                if let Some(overlay) = &s.overlay {
+                    overlay.set_input(OverlayInput::All);
+                }
+                changed = true;
+            } else {
+                tx.wake_after(Duration::from_secs_f64((at + RETRY_AFTER_S - now).max(0.0)));
+            }
         }
-        changed = true;
-    } else if let Some(at) = s.picked {
-        tx.wake_after(Duration::from_secs_f64((at + RETRY_AFTER_S - now).max(0.0)));
+        _ => {}
     }
     // It follows the pointer to another display, between drags.
     if s.overlay.is_some()
-        && s.scene.on
+        && s.lifecycle == Lifecycle::Open
         && let Some(aim) = &s.aim
         && aim.drag.is_none()
     {
@@ -784,30 +890,35 @@ pub(crate) fn poll(s: &mut PickerState, now: f64, tx: &mut Tx) -> bool {
         tx.wake_after(DISPLAY_EVERY);
     }
 
-    let off = !s.scene.on && !s.opening;
-    let since = match (off, s.off_since) {
-        (true, None) => *s.off_since.insert(now),
-        (true, Some(since)) => since,
-        (false, _) => {
-            s.off_since = None;
-            now
-        }
-    };
-    let leaving = since + HIDE_AFTER_S - now;
-    if off && leaving > 0.0 {
-        tx.wake_after(Duration::from_secs_f64(leaving));
-    }
-    let shown = !off || leaving > 0.0;
-    if s.shown != shown {
-        s.shown = shown;
-        if let Some(overlay) = &s.overlay {
-            if shown {
-                overlay.show();
+    match s.lifecycle {
+        Lifecycle::PickedFade { at, off_since } => {
+            let leaving = off_since + HIDE_AFTER_S - now;
+            if leaving > 0.0 {
+                tx.wake_after(Duration::from_secs_f64(leaving));
             } else {
-                overlay.hide();
-                if s.want.is_none() || s.want == Some(Mode::Iphone) {
-                    s.aim = None;
-                }
+                s.lifecycle = Lifecycle::PickedHidden { at };
+            }
+        }
+        Lifecycle::Closing { since } => {
+            let leaving = since + HIDE_AFTER_S - now;
+            if leaving > 0.0 {
+                tx.wake_after(Duration::from_secs_f64(leaving));
+            } else {
+                s.lifecycle = Lifecycle::Closed;
+            }
+        }
+        _ => {}
+    }
+    let shown = s.lifecycle.overlay_up();
+    if was_shown != shown
+        && let Some(overlay) = &s.overlay
+    {
+        if shown {
+            overlay.show();
+        } else {
+            overlay.hide();
+            if s.want.is_none() || s.want == Some(Mode::Iphone) {
+                s.aim = None;
             }
         }
     }
@@ -830,6 +941,17 @@ pub(super) fn placement(display: [f32; 4]) -> rune::OverlayPlacement {
     }
 }
 
+/// Which picker an overlay is: its window's name, whether recordings see
+/// it, whether it's made at launch, and who learns its window number.
+pub(crate) struct PickerRole {
+    pub(crate) name: &'static str,
+    /// The whole display's badge.
+    pub(crate) screen_label: &'static str,
+    pub(crate) exclude_from_capture: bool,
+    pub(crate) prewarm: bool,
+    pub(crate) created: fn(u32),
+}
+
 /// The picker overlay, as the app and the capsule hold it.
 #[derive(Clone)]
 pub(crate) struct PickerOverlay {
@@ -841,34 +963,60 @@ pub(crate) struct PickerOverlay {
 }
 
 impl PickerOverlay {
-    /// Adds the overlay, prewarmed and hidden. `act` starts what it picks;
-    /// it runs on the main thread, so it must only hand the action on.
+    /// Adds the overlay, hidden, holding no GPU surface while hidden, nor on
+    /// macOS and Windows a window. `act` starts what it picks; it runs on
+    /// the main thread, so it must only hand the action on.
     pub(crate) fn install<S: 'static>(
         app: &mut rune::App<S>,
         act: impl Fn(Action) + Send + Sync + 'static,
     ) -> Self {
+        Self::install_as(
+            app,
+            act,
+            PickerRole {
+                name: "Hex capture picker",
+                screen_label: FULL_SCREEN,
+                exclude_from_capture: !crate::capture_host::own_windows_recorded(),
+                prewarm: true,
+                created: |window| {
+                    crate::capture_host::exclude_window(
+                        crate::capture_host::OwnWindow::Picker,
+                        window,
+                    );
+                },
+            },
+        )
+    }
+
+    /// [`Self::install`] as another picker: the screenshot one has its own
+    /// window, kept out of every capture.
+    pub(crate) fn install_as<S: 'static>(
+        app: &mut rune::App<S>,
+        act: impl Fn(Action) + Send + Sync + 'static,
+        role: PickerRole,
+    ) -> Self {
         use rune::{OverlayLevel, OverlayOptions, OverlayPlacement, OverlaySpec};
-        let spec = OverlaySpec::new("Hex capture picker", (1440.0, 900.0), view)
+        let created = role.created;
+        let spec = OverlaySpec::new(role.name, (1440.0, 900.0), view)
             .options(OverlayOptions {
                 placement: Some(OverlayPlacement::FullScreen),
                 display: DISPLAY,
                 // Under the capsule, so its chips still take clicks.
                 level: OverlayLevel::AboveStatus,
-                exclude_from_capture: !crate::capture_host::own_windows_recorded(),
+                exclude_from_capture: role.exclude_from_capture,
                 input: OverlayInput::All,
-                prewarm: true,
+                prewarm: role.prewarm,
                 ..Default::default()
             })
+            .release_gpu_when_hidden()
             .poll(poll)
-            .on_created(|c| {
+            .on_created(move |c| {
                 if let Some(window) = c.window_number {
-                    crate::capture_host::exclude_window(
-                        crate::capture_host::OwnWindow::Picker,
-                        window,
-                    );
+                    created(window);
                 }
             });
         let mut state = PickerState::new();
+        state.screen_label = role.screen_label;
         let act: super::Act = Arc::new(act);
         state.act = Some(act.clone());
         let shortcut = state.shortcut.clone();
@@ -885,21 +1033,48 @@ impl PickerOverlay {
         }
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     /// Lets screen recordings see the picker, or keeps it out.
     pub(crate) fn show_in_recordings(&self, shown: bool) {
         self.overlay.set_exclude_from_capture(!shown);
     }
 
+    /// Changes the whole display's badge from the next time it shows, as
+    /// the screenshot picker does to record rather than shoot.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn set_screen_label(&self, label: &'static str) {
+        self.overlay.update(move |s, _| s.screen_label = label);
+    }
+
     /// Shows the picker for `mode`, or closes it; safe from any thread.
     pub(crate) fn set(&self, mode: Option<Mode>) {
+        self.set_if(mode, || true);
+    }
+
+    /// Check request ownership when the queued update reaches the UI too.
+    pub(crate) fn set_if(
+        &self,
+        mode: Option<Mode>,
+        current: impl FnOnce() -> bool + Send + 'static,
+    ) {
         // Wayland lists no windows to pick from: the portal's picker does.
         #[cfg(target_os = "linux")]
         if mode == Some(Mode::Window) {
             (self.act)(Action::Start(CaptureTarget::Window { id: 0 }));
             return;
         }
+        // On Wayland without layer-shell (GNOME) the picker takes clicks, so
+        // it floats on XWayland only by Labs › Annotate on GNOME, decided at
+        // each show like the capsule's.
+        #[cfg(target_os = "linux")]
+        if mode.is_some() {
+            self.overlay
+                .set_xwayland_input(crate::linux::annotate_overlays::on_xwayland());
+        }
         self.overlay.update(move |s, tx| {
+            if !current() {
+                return;
+            }
             s.want = mode;
             tx.wake_after(Duration::ZERO);
         });
@@ -953,30 +1128,6 @@ pub(crate) fn view(s: &PickerState, cx: &mut Cx<PickerState>) -> El {
     if s.backdrop {
         root = root.child(desktop(p, s));
     }
-    let [x, y, tw, th] = scene.target;
-    let (radius, ring, ring_color, edge_color, tint) = match scene.kind {
-        Kind::Window => (
-            WINDOW_RADIUS,
-            WINDOW_RING,
-            k.alpha(k.c.border_focus, 0.93),
-            k.alpha(k.c.black, 0.0),
-            k.alpha(k.c.border_focus, TINT),
-        ),
-        Kind::Area | Kind::Screen => (
-            0.0,
-            AREA_RING,
-            k.alpha(k.c.white, 0.92),
-            k.alpha(k.c.black, AREA_EDGE),
-            k.alpha(k.c.white, 0.0),
-        ),
-        Kind::None => (
-            0.0,
-            AREA_RING,
-            k.alpha(k.c.white, 0.0),
-            k.alpha(k.c.black, 0.0),
-            k.alpha(k.c.white, 0.0),
-        ),
-    };
     let mut layer = el()
         .key("layer")
         .trace_name("picker")
@@ -985,36 +1136,7 @@ pub(crate) fn view(s: &PickerState, cx: &mut Cx<PickerState>) -> El {
         .opacity(if scene.on { 1.0 } else { 0.0 })
         .opacity_motion(FADE)
         .motion(MOVE)
-        .child(
-            el().key("dim")
-                .trace_name("dim")
-                .absolute(x - REACH, y - REACH)
-                .size(tw + 2.0 * REACH, th + 2.0 * REACH)
-                .radius(radius + REACH)
-                .border(REACH, k.alpha(k.c.black, DIM))
-                .child(
-                    el().key("target")
-                        .trace_name("target")
-                        .absolute(REACH, REACH)
-                        .size(tw, th)
-                        .radius(radius)
-                        .fill(tint)
-                        .child(
-                            el().trace_name("edge")
-                                .absolute(-AREA_RING, -AREA_RING)
-                                .size(tw + 2.0 * AREA_RING, th + 2.0 * AREA_RING)
-                                .radius(radius + AREA_RING)
-                                .border(AREA_RING, edge_color)
-                                .child(
-                                    el().trace_name("ring")
-                                        .absolute(AREA_RING, AREA_RING)
-                                        .size(tw, th)
-                                        .radius(radius)
-                                        .border(ring, ring_color),
-                                ),
-                        ),
-                ),
-        );
+        .child(dim(p, scene.kind, scene.target, true));
     {
         let badge = &s.badge;
         let [bx, by, bw, bh] = badge.rect;
@@ -1074,6 +1196,66 @@ pub(crate) fn view(s: &PickerState, cx: &mut Cx<PickerState>) -> El {
     root
 }
 
+/// The dim around `target` (`[x, y, w, h]` in the overlay's points) and
+/// the outline `kind` gives it: one border reaching past every edge of the
+/// display, so it moves with the target in one piece. A window is tinted
+/// only while `tinted`, as the picker aims; the recording dim
+/// ([`super::recording_dim`]) draws the same hole and outline untinted.
+pub(super) fn dim(p: Paint, kind: Kind, [x, y, tw, th]: [f32; 4], tinted: bool) -> El {
+    let k = p.k;
+    let (radius, ring, ring_color, edge_color, tint) = match kind {
+        Kind::Window => (
+            WINDOW_RADIUS,
+            WINDOW_RING,
+            k.alpha(k.c.border_focus, 0.93),
+            k.alpha(k.c.black, 0.0),
+            k.alpha(k.c.border_focus, if tinted { TINT } else { 0.0 }),
+        ),
+        Kind::Area | Kind::Screen => (
+            0.0,
+            AREA_RING,
+            k.alpha(k.c.white, 0.92),
+            k.alpha(k.c.black, AREA_EDGE),
+            k.alpha(k.c.white, 0.0),
+        ),
+        Kind::None => (
+            0.0,
+            AREA_RING,
+            k.alpha(k.c.white, 0.0),
+            k.alpha(k.c.black, 0.0),
+            k.alpha(k.c.white, 0.0),
+        ),
+    };
+    el().key("dim")
+        .trace_name("dim")
+        .absolute(x - REACH, y - REACH)
+        .size(tw + 2.0 * REACH, th + 2.0 * REACH)
+        .radius(radius + REACH)
+        .border(REACH, k.alpha(k.c.black, DIM))
+        .child(
+            el().key("target")
+                .trace_name("target")
+                .absolute(REACH, REACH)
+                .size(tw, th)
+                .radius(radius)
+                .fill(tint)
+                .child(
+                    el().trace_name("edge")
+                        .absolute(-AREA_RING, -AREA_RING)
+                        .size(tw + 2.0 * AREA_RING, th + 2.0 * AREA_RING)
+                        .radius(radius + AREA_RING)
+                        .border(AREA_RING, edge_color)
+                        .child(
+                            el().trace_name("ring")
+                                .absolute(AREA_RING, AREA_RING)
+                                .size(tw, th)
+                                .radius(radius)
+                                .border(ring, ring_color),
+                        ),
+                ),
+        )
+}
+
 /// Scrawl's camera cursor: a dark disc with a camera on it.
 fn camera(p: Paint) -> El {
     let k = p.k;
@@ -1118,16 +1300,23 @@ fn camera(p: Paint) -> El {
 
 /// A plain desktop with the aim's windows on it, back to front.
 fn desktop(p: Paint, s: &PickerState) -> El {
-    let k = p.k;
-    let [w, h] = s.scene.size;
-    let mut desk = el().size(w, h).fill(k.c.layer_03);
     let Some(aim) = &s.aim else {
-        return desk;
+        return el()
+            .size(s.scene.size[0], s.scene.size[1])
+            .fill(p.k.c.layer_03);
     };
-    for window in aim.windows.iter().flatten().rev() {
+    desk(p, aim.display, aim.windows.as_deref().unwrap_or_default())
+}
+
+/// A plain desktop for stills: `display` (global points) with `windows`,
+/// front first.
+pub(super) fn desk(p: Paint, display: [f32; 4], windows: &[Window]) -> El {
+    let k = p.k;
+    let mut desk = el().size(display[2], display[3]).fill(k.c.layer_03);
+    for window in windows.iter().rev() {
         let [x, y, ww, wh] = window.frame;
         let mut pane = el()
-            .absolute(x - aim.display[0], y - aim.display[1])
+            .absolute(x - display[0], y - display[1])
             .size(ww, wh)
             .radius(WINDOW_RADIUS)
             .fill(k.c.bg_base)
@@ -1168,7 +1357,7 @@ pub(crate) mod tests {
             Window {
                 id: 1,
                 frame: [120.0, 90.0, 520.0, 340.0],
-                label: "Brave Browser — problems.kitlangton.com".into(),
+                label: "Brave Browser — example.com".into(),
             },
             Window {
                 id: 2,
@@ -1222,36 +1411,39 @@ pub(crate) mod tests {
     #[test]
     fn the_badge_stays_on_the_display() {
         let size = [960.0, 600.0];
-        // Below the area's trailing corner, else above it, else inside.
+        let area = [100.0, 100.0, 200.0, 100.0];
+        let badge = [80.0, 22.0];
+        // Beside the pointer, outside the area, whichever corner it drags.
         assert_eq!(
-            place_badge(
-                [100.0, 100.0, 200.0, 100.0],
-                [80.0, 22.0],
-                size,
-                Anchor::BelowTrailing
-            ),
-            [220.0, 208.0]
+            place_badge(area, badge, size, Anchor::Pointer([300.0, 200.0])),
+            [314.0, 214.0]
         );
         assert_eq!(
             place_badge(
-                [100.0, 480.0, 200.0, 100.0],
-                [80.0, 22.0],
+                [200.0, 100.0, 200.0, 100.0],
+                badge,
                 size,
-                Anchor::BelowTrailing
+                Anchor::Pointer([200.0, 100.0])
             ),
-            [220.0, 450.0]
+            [106.0, 64.0]
         );
+        // A side with no room takes the other.
+        assert_eq!(
+            place_badge(area, badge, size, Anchor::Pointer([100.0, 100.0])),
+            [114.0, 64.0]
+        );
+        // Flipped inward at the display's edges.
         assert_eq!(
             place_badge(
                 [0.0, 0.0, 960.0, 600.0],
-                [80.0, 22.0],
+                badge,
                 size,
-                Anchor::BelowTrailing
+                Anchor::Pointer([960.0, 600.0])
             ),
-            [872.0, 570.0]
+            [866.0, 564.0]
         );
         assert_eq!(
-            place_badge([0.0, 0.0, 40.0, 40.0], [80.0, 22.0], size, Anchor::Center),
+            place_badge([0.0, 0.0, 40.0, 40.0], badge, size, Anchor::Center),
             [8.0, 9.0]
         );
     }
@@ -1307,7 +1499,7 @@ pub(crate) mod tests {
         );
         assert!(window.camera);
         let badge = window.badge.unwrap();
-        assert_eq!(badge.text, "Brave Browser — problems.kitlangton.com");
+        assert_eq!(badge.text, "Brave Browser — example.com");
         // Centred on the window.
         assert!((badge.rect[0] + badge.rect[2] * 0.5 - 380.0).abs() < 0.5);
 

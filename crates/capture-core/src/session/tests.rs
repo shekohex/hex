@@ -139,6 +139,7 @@ fn fixture(configure: impl FnOnce(&mut FakeStream)) -> Fixture {
     };
     active.sources.push(SourceRun {
         source: Source::Display(1),
+        label: None,
         name: "recording.mp4".into(),
         path: dir.path().join("recording.mp4"),
         stream: Box::new(stream),
@@ -147,6 +148,7 @@ fn fixture(configure: impl FnOnce(&mut FakeStream)) -> Fixture {
         attached: anchor,
         width: 200,
         height: 200,
+        scale: Some(2.0),
         rect,
         audio_tracks: Vec::new(),
     });
@@ -232,6 +234,7 @@ fn exclusions_reach_every_live_stream_without_stopping_it() {
         0,
         SourceRun {
             source: Source::Window(9),
+            label: Some("Terminal — zsh".into()),
             name: "window.mp4".into(),
             path: fixture.active.dir.join("window.mp4"),
             stream: Box::new(FakeStream {
@@ -248,6 +251,7 @@ fn exclusions_reach_every_live_stream_without_stopping_it() {
             attached: fixture.active.anchor,
             width: 100,
             height: 100,
+            scale: Some(2.0),
             rect,
             audio_tracks: Vec::new(),
         },
@@ -335,6 +339,49 @@ fn a_named_manifest_is_written_under_its_name() {
     assert!(!finished.dir.join(MANIFEST_NAME).exists());
     let manifest = Manifest::read_file(&finished.dir.join("take-1.capture.json")).unwrap();
     assert_eq!(manifest, finished.manifest);
+}
+
+#[test]
+fn markers_and_sidecars_round_trip_through_public_readers() {
+    let mut fixture = fixture(|_| {});
+    fixture.active.names.cursor = Some("cursor.json".into());
+    fixture.active.names.input = Some("input.json".into());
+    fixture.active.sources[0].label = Some("Editor — main.rs".into());
+    let anchor = fixture.active.anchor;
+    let mark_time = HostTime::from_nanos(anchor.as_nanos() + 250_000_000);
+    let mut active_recording = recording(fixture.active);
+    active_recording.mark_at(mark_time, "intro");
+
+    let finished = active_recording.stop().wait().unwrap();
+    assert!(
+        finished
+            .manifest
+            .started_at
+            .as_deref()
+            .is_some_and(|s| s.ends_with('Z'))
+    );
+    assert_eq!(
+        finished.manifest.sources[0].label.as_deref(),
+        Some("Editor — main.rs")
+    );
+    assert_eq!(finished.manifest.sources[0].scale, Some(2.0));
+    assert_eq!(
+        finished.manifest.markers,
+        vec![Marker {
+            host_ns: mark_time.as_nanos(),
+            label: "intro".into(),
+        }]
+    );
+
+    let cursor = crate::CursorBundle::read_file(&finished.dir.join("cursor.json")).unwrap();
+    assert_eq!(cursor.version, crate::SIDECAR_VERSION);
+    assert_eq!(cursor.sources, finished.cursor);
+
+    let input = crate::InputBundle::read_file(&finished.dir.join("input.json")).unwrap();
+    assert_eq!(input.version, crate::SIDECAR_VERSION);
+    assert_eq!(input.clock, Clock::MachHostNs);
+    assert_eq!(input.anchor_ns, anchor.as_nanos());
+    assert_eq!(input.events, finished.input);
 }
 
 #[test]
@@ -466,6 +513,21 @@ fn plan(dir: &Path) -> Plan {
 }
 
 #[test]
+fn an_hevc_movie_refuses_a_microphone_device() {
+    let dir = crate::test_dir::tempdir().unwrap();
+    let mut hevc = plan(dir.path());
+    hevc.sources[0].encoder = crate::Encoder::Hevc;
+    hevc.audio.mic = crate::Mic::Device {
+        id: "any".into(),
+        warmup: Duration::ZERO,
+    };
+    assert!(matches!(
+        crate::Recorder::start(hevc),
+        Err(crate::Error::ConfigureRecording(_))
+    ));
+}
+
+#[test]
 fn an_invalid_plan_is_refused_before_touching_the_screen() {
     let dir = crate::test_dir::tempdir().unwrap();
     let mut zero_fps = plan(dir.path());
@@ -528,6 +590,8 @@ fn records_a_region_at_its_long_edge() {
             },
         },
         long_edge: Some(1_280),
+        encoder: crate::Encoder::System,
+        quality: crate::HEVC_QUALITY,
     }];
     let recording = crate::Recorder::start(plan).unwrap();
     thread::sleep(Duration::from_secs(1));
@@ -535,6 +599,38 @@ fn records_a_region_at_its_long_edge() {
     assert_eq!(finished.error(), None);
     let source = &finished.manifest.sources[0];
     assert!(source.width <= 1_280 && source.width >= source.height * 2 - 2);
+}
+
+/// Needs Screen Recording permission and an awake display; records a region as native HEVC.
+#[test]
+#[ignore = "needs Screen Recording permission (TCC) and a live display"]
+fn records_a_region_as_native_hevc() {
+    let dir = crate::test_dir::tempdir().unwrap();
+    let main = objc2_core_graphics::CGMainDisplayID();
+    let mut plan = plan(dir.path());
+    plan.sources = vec![SourcePlan {
+        source: Source::Region {
+            display: main,
+            rect: crate::Rect {
+                x: 100.0,
+                y: 100.0,
+                width: 800.0,
+                height: 400.0,
+            },
+        },
+        long_edge: None,
+        encoder: crate::Encoder::Hevc,
+        quality: crate::HEVC_QUALITY,
+    }];
+    let recording = crate::Recorder::start(plan).unwrap();
+    thread::sleep(Duration::from_secs(2));
+    let finished = recording.stop().wait().unwrap();
+    assert_eq!(finished.error(), None);
+    let source = &finished.manifest.sources[0];
+    // Every pixel: 800 points at the display's own scale.
+    let scale = source.scale.unwrap();
+    assert_eq!(f64::from(source.width), (800.0 * scale).round());
+    assert!(source.duration_ms >= 1_500, "{}", source.duration_ms);
 }
 
 /// Needs Screen Recording permission and a display.

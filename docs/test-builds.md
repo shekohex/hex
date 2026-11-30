@@ -7,9 +7,9 @@ Artifacts are kept 14 days, and downloading one requires a GitHub login with
 access to the repository.
 
 ```ts
-hex-test-<commit>-macos-arm64       // Hex-Test-<commit>-arm64.dmg
-hex-test-<commit>-windows-x86_64    // Hex-Setup-<version>-windows-x64.exe + bare Hex-<version>-windows-x64.exe
-hex-test-<commit>-windows-aarch64   // Hex-Setup-<version>-windows-arm64.exe + bare Hex-<version>-windows-arm64.exe
+hex-test-<commit>-macos-arm64       // hex-test-<commit>-arm64.dmg
+hex-test-<commit>-windows-x86_64    // hex-setup-<version>-windows-x64.exe + bare hex-<version>-windows-x64.exe
+hex-test-<commit>-windows-aarch64   // hex-setup-<version>-windows-arm64.exe + bare hex-<version>-windows-arm64.exe
 hex-test-<commit>-linux-x86_64      // hex-<version>-linux-x64
 ```
 
@@ -50,17 +50,20 @@ To go back, quit Hex Test, delete it, and open Hex.
 ## Windows (10 or 11, x64 or ARM64)
 
 The installer and executable are unsigned, so SmartScreen warns: choose **More
-info**, then **Run anyway**.
+info**, then **Run anyway**. Smart App Control is stricter: it blocks an
+unsigned setup engine, and turning it off cannot be fully undone without
+resetting Windows. Use a VM, or a machine where it is already off; release
+installers carry the signed engine and work with it on.
 
 1. Quit Hex from its tray icon.
-2. Run `Hex-Setup-<version>-windows-<x64|arm64>.exe`. It replaces an installed Hex of
+2. Run `hex-setup-<version>-windows-<x64|arm64>.exe`. It replaces an installed Hex of
    the same or an older version in the usual per-user layout, and refuses to
    replace a newer one: uninstall that first from Apps & Features (settings are
-   kept). Or skip the installer and run the bare `Hex-<version>-windows-<arch>.exe` from any folder.
+   kept). Or skip the installer and run the bare `hex-<version>-windows-<arch>.exe` from any folder.
 3. The test build never self-updates. To return to the release, run the
    release installer from <https://anoma.ly/hex>.
 
-## Linux (x86_64 Arch, current glibc)
+## Linux (x86_64)
 
 An installed Hex starts through its systemd user unit, so launching the test
 binary normally would just start the installed one. Run the test binary as the
@@ -79,5 +82,5 @@ After Ctrl-C, `hex` starts the installed Hex again.
 
 Include the commit from the artifact name, the OS and architecture, and the
 logs: `~/Library/Application Support/hex/logs/` on macOS,
-`%APPDATA%\hex\logs\` on Windows, and
+`%LOCALAPPDATA%\hex\logs\` on Windows, and
 `~/.local/share/hex/logs/` on Linux.

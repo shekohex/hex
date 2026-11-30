@@ -5,8 +5,8 @@ use color_eyre::eyre::{Result, eyre};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    events::DictationTimings,
-    linux_context::{CaptureContext, ContextCapture},
+    desktop::events::DictationTimings,
+    linux::provider_context::{CaptureContext, ContextCapture},
 };
 
 const MAX_AUDIO_BYTES: usize = 32 * 1024 * 1024;

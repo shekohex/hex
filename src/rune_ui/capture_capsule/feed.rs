@@ -8,12 +8,12 @@ use std::time::Duration;
 use scrawl_capture::capture::Stage;
 
 use super::CaptureCapsule;
-use super::flow::{Action, Delivered, Dest, Failure, Input, Mode, Route, Undone};
+use super::flow::{Action, Delivered, Dest, Failure, Grant, Input, Mode, Route, Undone};
 use super::ink::InkOverlay;
 use super::picker::PickerOverlay;
 use crate::capture_host::{
-    CaptureCommand, CaptureRoute, CaptureSnapshot, CaptureTarget, RouteAnswer, RouteDelivery,
-    RouteDest, TargetKind,
+    AskedBy, CaptureCommand, CaptureNeed, CaptureRoute, CaptureSnapshot, CaptureTarget, NeedState,
+    RouteAnswer, RouteDelivery, RouteDest,
 };
 
 /// The capture the capsule shows, the stage it last showed, and whether its
@@ -35,6 +35,11 @@ pub(crate) struct Follow {
     /// reached the capsule.
     route: Option<CaptureRoute>,
     phone: bool,
+    /// The shown capture is a Screenshots recording: once it stops, the
+    /// screenshot card takes it and the capsule folds.
+    clip: bool,
+    /// The shown capture's initial clipboard copy failed.
+    uncopied: bool,
 }
 
 impl Follow {
@@ -93,10 +98,11 @@ impl Follow {
                 self.route = None;
                 self.worked = recording.worked;
                 self.began = recording.screen;
+                self.clip = recording.clip;
+                self.uncopied = false;
+                // No target chips: Annotate records the screen, and the
+                // capsule's toolbar (the pen) takes their place.
                 inputs.push(Input::Stage(Stage::Recording));
-                if recording.target == TargetKind::Pointer && !recording.worked {
-                    inputs.push(Input::Chips);
-                }
             } else if recording.worked && !self.worked {
                 self.worked = true;
                 inputs.push(Input::Worked);
@@ -104,19 +110,52 @@ impl Follow {
             self.began |= recording.screen;
             return inputs;
         }
-        let stage = self.stage(snapshot);
-        if stage == Some(Input::Stage(Stage::Done)) && heard_nothing(snapshot, self.shown.as_ref())
+        // A stopped recording folds unless it failed, which still shows.
+        // A failed clip keeps `clip` until the failure is handled, so its
+        // helper returns to the picker.
+        if self.clip
+            && let Some((bundle, Stage::Recording)) = &self.shown
+            && !snapshot
+                .last
+                .as_ref()
+                .is_some_and(|last| last.bundle == *bundle && last.stage == Stage::Failed)
         {
-            inputs.push(Input::NothingHeard);
+            self.clip = false;
+            self.shown = None;
+            inputs.push(Input::Gone);
+            return inputs;
+        }
+        let stage = self.stage(snapshot);
+        if matches!(stage, Some(Input::Written { .. })) {
+            if heard_nothing(snapshot, self.shown.as_ref()) {
+                inputs.push(Input::NothingHeard);
+            }
+            if copy_failed(snapshot, self.shown.as_ref()) {
+                self.uncopied = true;
+                inputs.push(Input::CopyFailed);
+            }
+        } else if self.uncopied && !copy_failed(snapshot, self.shown.as_ref()) {
+            self.uncopied = false;
+            inputs.push(Input::Copied);
         }
         inputs.extend(stage);
         inputs.extend(self.routed(snapshot));
         inputs
     }
 
+    /// What a helper this capture opens should return to: a Screenshots
+    /// recording (`clip`) reopens its picker, any other capture records the
+    /// screen.
+    fn asked_by(&self) -> AskedBy {
+        if self.clip {
+            AskedBy::Screenshots { record: true }
+        } else {
+            AskedBy::Capture
+        }
+    }
+
     /// What the router's news for the shown capture tells the capsule. The
-    /// capsule shows a rule's or a chip's send as sent itself, so only what
-    /// it can't know moves it: the answer, the send going (for its sound),
+    /// capsule follows the answer and its refinements, the send going,
     /// a send OpenCode didn't take (and its later retry), how an Undo
     /// ended, and a failed send.
     fn routed(&mut self, snapshot: &CaptureSnapshot) -> Vec<Input> {
@@ -139,8 +178,16 @@ impl Follow {
         let answered = |route: Option<&CaptureRoute>| {
             route.is_some_and(|route| route.answer != RouteAnswer::Looking)
         };
+        if before.as_ref().and_then(|b| b.rule_match.as_ref()) != route.rule_match.as_ref() {
+            inputs.push(Input::RuleMatch(route.rule_match.clone()));
+        }
         if answered(Some(&route)) && !answered(before.as_ref()) {
             inputs.extend(capsule_route(&route.answer).map(Input::Routed));
+        } else if before
+            .as_ref()
+            .is_some_and(|before| before.answer != route.answer)
+        {
+            inputs.extend(capsule_route(&route.answer).map(Input::Refined));
         }
         let was = before.and_then(|before| before.delivery);
         if route.delivery == was {
@@ -155,6 +202,7 @@ impl Follow {
             {
                 inputs.push(Input::Delivered(Delivered::Sent { to }));
             }
+            Some(RouteDelivery::Sending { .. }) => inputs.push(Input::Sending),
             // A send the capsule knows of, or one from `hex capture send`.
             Some(RouteDelivery::Sent { .. }) => inputs.push(Input::Settled),
             Some(RouteDelivery::TakenBack) => inputs.push(Input::Undone(Undone::TakenBack)),
@@ -193,6 +241,20 @@ impl Follow {
                 .take_if(|(_, stage)| *stage == Stage::Recording)?;
             return Some(Input::Gone);
         };
+        // A writer's last progress tick is not its publication: the settled
+        // bundle also tells us whether a routing answer is still pending.
+        let written = if stage == Stage::Done {
+            let last = snapshot
+                .last
+                .as_ref()
+                .filter(|last| last.bundle == *bundle && last.stage == Stage::Done)?;
+            Some(Input::Written {
+                bundle: bundle.clone(),
+                routing: last.route.is_some(),
+            })
+        } else {
+            None
+        };
         if self
             .shown
             .as_ref()
@@ -214,13 +276,21 @@ impl Follow {
             };
             return Some(Input::Failed(what, error));
         }
-        Some(Input::Stage(stage))
+        written.or(Some(Input::Stage(stage)))
     }
 }
 
+/// Whether the shown capture's summary didn't reach the clipboard.
+fn copy_failed(snapshot: &CaptureSnapshot, shown: Option<&(PathBuf, Stage)>) -> bool {
+    snapshot.last.as_ref().is_some_and(|last| {
+        shown.is_some_and(|(bundle, _)| *bundle == last.bundle) && last.copy_error.is_some()
+    })
+}
+
 /// Whether the shown capture was written with a transcript that has no
-/// words. One that has no transcript at all (the transcriber was missing
-/// or failed) wasn't silence.
+/// words: none timed and none in its text, so only silence reads as "no
+/// speech" for a model that gives no times. One that has no transcript at
+/// all (the transcriber was missing or failed) wasn't silence.
 fn heard_nothing(snapshot: &CaptureSnapshot, shown: Option<&(PathBuf, Stage)>) -> bool {
     snapshot.last.as_ref().is_some_and(|last| {
         shown.is_some_and(|(bundle, _)| *bundle == last.bundle)
@@ -237,17 +307,31 @@ fn capsule_route(answer: &RouteAnswer) -> Option<Route> {
         dests
             .iter()
             .map(|dest| {
-                Dest::new(dest.name.clone(), dest.why.clone()).session(dest.session.clone())
+                let folder = dest
+                    .directory
+                    .as_deref()
+                    .and_then(|directory| directory.file_name())
+                    .map(|name| name.to_string_lossy().into_owned());
+                let directory = dest
+                    .directory
+                    .as_deref()
+                    .map(|dir| dir.display().to_string());
+                Dest::new(dest.name.clone(), dest.why.clone())
+                    .session(dest.session.clone())
+                    .folder(folder)
+                    .directory(directory)
             })
             .collect()
     };
     Some(match answer {
         RouteAnswer::Looking => return None,
+        RouteAnswer::ResolvingRule { name } => Route::ResolvingRule { name: name.clone() },
         RouteAnswer::Rule {
             to,
             suggested,
             recent,
             site,
+            by,
         } => Route::Rule {
             to: dests(std::slice::from_ref(to)).remove(0),
             suggested: dests(std::slice::from_ref(to))
@@ -256,6 +340,7 @@ fn capsule_route(answer: &RouteAnswer) -> Option<Route> {
                 .collect(),
             recent: dests(recent),
             site: site.clone(),
+            by: *by,
         },
         RouteAnswer::Guess {
             suggested,
@@ -276,7 +361,7 @@ fn capsule_route(answer: &RouteAnswer) -> Option<Route> {
     })
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 /// The capsule, its picker, and the ink, installed together.
 pub(crate) struct CaptureOverlays {
     capsule: CaptureCapsule,
@@ -287,15 +372,37 @@ pub(crate) struct CaptureOverlays {
 }
 
 impl CaptureOverlays {
-    /// Adds the three overlays, prewarmed and hidden, and starts following
-    /// captures.
-    pub(crate) fn install<S: 'static>(app: &mut rune::App<S>) -> Self {
+    /// Adds the three overlays, hidden, and starts following captures. They
+    /// make their GPU surfaces only to show, and on macOS and Windows their
+    /// windows too, so a Hex that never annotates holds none: idle
+    /// screen-sized panels emptied macOS 27's Mission Control Space
+    /// thumbnails (#1315).
+    pub(crate) fn install(app: &mut rune::App<crate::rune_ui::Ui>) -> Self {
         let picker = PickerOverlay::install(app, act);
         let aim = picker.clone();
-        let capsule = CaptureCapsule::install(app, move |action| act(aim.resolve(action)));
+        #[cfg(not(target_os = "macos"))]
+        let window = app.handle();
+        let capsule = CaptureCapsule::install(app, move |action| match aim.resolve(action) {
+            Action::OpenRules => {
+                #[cfg(target_os = "macos")]
+                crate::macos_rune::open_routing_rules();
+                #[cfg(not(target_os = "macos"))]
+                {
+                    window.open();
+                    window.update(|ui, tx| {
+                        crate::rune_ui::show(ui, crate::rune_ui::Destination::RoutingRules, tx);
+                    });
+                }
+            }
+            other => act(other),
+        });
         capsule.attach(picker.clone());
         let ink = InkOverlay::install(app);
+        let lit = capsule.clone();
+        super::ink::on_drawing(move |on| lit.input(Input::Drawing(on)));
         follow(capsule.clone(), ink.clone());
+        let helper = capsule.clone();
+        crate::capture_host::on_missing(move |need, asked_by| show_helper(&helper, need, asked_by));
         Self {
             capsule,
             picker,
@@ -304,19 +411,18 @@ impl CaptureOverlays {
         }
     }
 
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     /// Follows `capture.show_overlays_in_recordings` on windows already
-    /// made; returns the new value when it changed.
-    pub(crate) fn follow_recordings(&mut self) -> Option<bool> {
+    /// made.
+    pub(crate) fn follow_recordings(&mut self) {
         let shown = crate::capture_host::own_windows_recorded();
         if shown == self.shown {
-            return None;
+            return;
         }
         self.shown = shown;
         self.capsule.show_in_recordings(shown);
         self.picker.show_in_recordings(shown);
         self.ink.show_in_recordings(shown);
-        Some(shown)
     }
 }
 
@@ -338,29 +444,81 @@ pub(crate) fn follow(capsule: CaptureCapsule, ink: InkOverlay) {
                 let inputs = follow.next(&snapshot);
                 // The first frame goes ahead of "Copied", so the capsule
                 // lands with it rather than swapping its check a moment on.
-                if inputs.contains(&Input::Stage(Stage::Done))
+                let mut screenless = false;
+                if inputs
+                    .iter()
+                    .any(|input| matches!(input, Input::Written { .. }))
                     && let Some((bundle, _)) = &follow.shown
-                    && let Some(image) = first_frame(&images, bundle)
                 {
-                    capsule.thumbnail(image);
+                    screenless = !bundle.join("frames/frame-01.png").exists();
+                    if let Some(image) = first_frame(&images, bundle) {
+                        capsule.thumbnail(image);
+                    }
                 }
                 for input in inputs {
-                    capsule.input(match input {
-                        // The common first-capture failure: the engine's
-                        // own reason for it is a ScreenCaptureKit error.
-                        #[cfg(target_os = "macos")]
-                        Input::Failed(what @ (Failure::Start | Failure::Save), _)
-                            if !crate::meeting::screen_recording_permitted() =>
-                        {
-                            Input::Failed(what, Some(SCREEN_RECORDING_OFF.into()))
-                        }
-                        input => input,
-                    });
+                    // The common first-capture failure, whose own reason is
+                    // a ScreenCaptureKit error: the helper says what to do.
+                    if let Input::Failed(Failure::Start | Failure::Save, _) = &input
+                        && screen_off()
+                    {
+                        show_helper(&capsule, CaptureNeed::ScreenRecording, follow.asked_by());
+                        continue;
+                    }
+                    capsule.input(input);
+                }
+                // Sent with only the voice and marks: the helper follows
+                // once its capsule folds.
+                if screenless && screen_off() {
+                    show_helper(&capsule, CaptureNeed::ScreenRecording, follow.asked_by());
+                }
+                // The capture the clip flag describes settled: a later
+                // failure is its own.
+                if follow.clip && !matches!(follow.shown, Some((_, Stage::Recording))) {
+                    follow.clip = false;
                 }
             }
         });
     if let Err(error) = spawned {
         tracing::warn!(%error, "could not start the capture capsule's thread");
+    }
+}
+
+/// Follows `need` while the permission helper shows it, once a second on
+/// its own thread, until it's granted or the helper would have folded. One
+/// watch at a time: a later refusal hands the running one its need.
+fn watch_grant(capsule: CaptureCapsule, need: CaptureNeed) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static WATCHING: AtomicBool = AtomicBool::new(false);
+    static NEED: Mutex<Option<CaptureNeed>> = Mutex::new(None);
+    *NEED.lock().unwrap_or_else(|e| e.into_inner()) = Some(need);
+    if WATCHING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("capture-permission".into())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            while started.elapsed().as_secs_f64() < super::flow::PERMISSION_HOLD_S {
+                let Some(need) = *NEED.lock().unwrap_or_else(|e| e.into_inner()) else {
+                    break;
+                };
+                let grant = match crate::capture_host::permission_state(need, false) {
+                    None => Grant::Ready,
+                    Some(NeedState::Restart) => Grant::Restart,
+                    Some(NeedState::Off) => Grant::Off,
+                };
+                capsule.input(Input::Permission(need, grant));
+                if grant == Grant::Ready {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            WATCHING.store(false, Ordering::Release);
+        });
+    if let Err(error) = spawned {
+        WATCHING.store(false, Ordering::Release);
+        tracing::warn!(%error, "could not watch a capture permission");
     }
 }
 
@@ -399,6 +557,15 @@ pub(crate) fn act(action: Action) {
             command(CaptureCommand::FindPhone),
         ],
         Action::Start(target) => vec![command(CaptureCommand::Start(target))],
+        // The Screenshots picker's permission was granted: open it again,
+        // in the mode its shortcut asked for.
+        Action::OpenScreenshots { record } => {
+            #[cfg(target_os = "macos")]
+            crate::screenshots::open(record);
+            #[cfg(not(target_os = "macos"))]
+            let _ = record;
+            return;
+        }
         // What the picker would record, when it has nothing to record yet
         // (its windows still load): the pointer's display.
         // Wayland lists no windows: the portal's own picker chooses one.
@@ -418,9 +585,31 @@ pub(crate) fn act(action: Action) {
             to,
             always: always.is_some(),
         })],
+        Action::SaveRule { kind, key, target } => {
+            vec![command(CaptureCommand::SaveRule(kind, key, target))]
+        }
+        Action::OpenRules => {
+            #[cfg(target_os = "macos")]
+            crate::macos_rune::open_routing_rules();
+            return;
+        }
         Action::Undo { .. } => vec![command(CaptureCommand::Undo)],
-        Action::Paste => vec![command(CaptureCommand::Paste)],
+        Action::Hold(on) => vec![command(CaptureCommand::Hold(on))],
+        Action::Pen => {
+            crate::capture_host::toggle_pen();
+            return;
+        }
+        Action::Copy(bundle) => vec![command(CaptureCommand::Copy(bundle))],
+        Action::Paste(bundle) => vec![command(CaptureCommand::Paste(bundle))],
         Action::Inspect => vec![command(CaptureCommand::Inspect)],
+        Action::Allow(need) => {
+            crate::capture_host::allow_permission(need);
+            return;
+        }
+        Action::Restart => {
+            crate::capture_host::restart_for_permission();
+            return;
+        }
     };
     for control in controls {
         if let Err(error) = crate::capture_host::send_to_listener(control) {
@@ -429,15 +618,28 @@ pub(crate) fn act(action: Action) {
     }
 }
 
-/// Why a capture failed when Screen Recording isn't granted.
-#[cfg(target_os = "macos")]
-const SCREEN_RECORDING_OFF: &str = "Screen Recording is off";
+/// Whether this Hex can't record the screen now, read afresh.
+fn screen_off() -> bool {
+    crate::capture_host::permission_state(CaptureNeed::ScreenRecording, true).is_some()
+}
 
-/// The pointer, in global top-left points. Wayland tells Hex nothing of it:
-/// the portal picks the screen.
-#[cfg(not(target_os = "macos"))]
+/// Opens the permission helper for `need` and follows its grant.
+fn show_helper(capsule: &CaptureCapsule, need: CaptureNeed, asked_by: AskedBy) {
+    capsule.input(Input::NeedsPermission(need, asked_by));
+    watch_grant(capsule.clone(), need);
+}
+
+/// The pointer. Wayland tells Hex nothing of it: the portal picks the
+/// screen.
+#[cfg(target_os = "linux")]
 fn pointer() -> [f64; 2] {
     [0.0, 0.0]
+}
+
+/// The pointer, in global physical pixels, as the engine's targets are.
+#[cfg(target_os = "windows")]
+fn pointer() -> [f64; 2] {
+    scrawl_capture::screens::pointer().unwrap_or_default()
 }
 
 /// The pointer, in global top-left points.
@@ -484,8 +686,9 @@ mod tests {
                 bundle: bundle(name),
                 since: CaptureInstant::now(),
                 screen: true,
-                target: TargetKind::Display,
+                target: crate::capture_host::TargetKind::Display,
                 worked: false,
+                clip: false,
             }),
             finishing: Vec::new(),
             last: None,
@@ -517,12 +720,56 @@ mod tests {
                 stage,
                 words: Some(12),
                 gaps: Some(0),
+                audio_stopped_at_ms: None,
                 missing_transcript: None,
                 error: None,
+                copy_error: None,
                 route: None,
             }),
             phone: None,
         }
+    }
+
+    fn written(name: &str, routing: bool) -> Input {
+        Input::Written {
+            bundle: bundle(name),
+            routing,
+        }
+    }
+
+    #[test]
+    fn a_failed_copy_recovers_when_retry_clears_copy_error() {
+        let mut follow = Follow::default();
+        assert_eq!(
+            follow.next(&recording("a")),
+            [Input::Stage(Stage::Recording)]
+        );
+        let mut failed = settled("a", Stage::Done);
+        failed.last.as_mut().unwrap().copy_error = Some("clipboard busy".into());
+        assert_eq!(
+            follow.next(&failed),
+            [Input::CopyFailed, written("a", false)]
+        );
+        // Once the retry clears copy_error on the same bundle, Follow emits Copied.
+        assert_eq!(follow.next(&settled("a", Stage::Done)), [Input::Copied]);
+        assert_eq!(follow.next(&settled("a", Stage::Done)), []);
+    }
+
+    #[test]
+    fn paste_follows_the_displayed_bundle_not_a_later_completion() {
+        use super::super::{flow::Flow, surface::Id};
+        let mut follow = Follow::default();
+        let mut flow = Flow::new();
+        for snapshot in [
+            recording("shown"),
+            settled("shown", Stage::Done),
+            settled("other", Stage::Done),
+        ] {
+            for input in follow.next(&snapshot) {
+                flow.input(input, 1.0);
+            }
+        }
+        assert_eq!(flow.click(Id::Paste, 1.1), [Action::Paste(bundle("shown"))]);
     }
 
     #[test]
@@ -540,9 +787,59 @@ mod tests {
         );
         assert_eq!(
             follow.next(&settled("a", Stage::Done)),
-            [Input::Stage(Stage::Done)]
+            [written("a", false)]
         );
         assert_eq!(follow.next(&settled("a", Stage::Done)), []);
+    }
+
+    #[test]
+    fn a_stopped_screenshot_recording_folds_the_capsule() {
+        let mut follow = Follow::default();
+        let mut clip = recording("a");
+        clip.recording.as_mut().unwrap().clip = true;
+        assert_eq!(follow.next(&clip), [Input::Stage(Stage::Recording)]);
+        assert_eq!(
+            follow.next(&finishing("a", Stage::Stopping, false)),
+            [Input::Gone]
+        );
+        assert_eq!(follow.next(&finishing("a", Stage::Writing, false)), []);
+        assert_eq!(follow.next(&settled("a", Stage::Done)), []);
+    }
+
+    /// A Screenshots recording that fails keeps its picker origin until the
+    /// helper is shown; one that folds normally leaves nothing behind.
+    #[test]
+    fn a_failed_screenshots_recording_asks_for_its_picker() {
+        let mut follow = Follow::default();
+        let mut clip = recording("a");
+        clip.recording.as_mut().unwrap().clip = true;
+        follow.next(&clip);
+        assert_eq!(follow.asked_by(), AskedBy::Screenshots { record: true });
+        let mut failed = settled("a", Stage::Failed);
+        failed.last.as_mut().unwrap().error = Some("screen recording stopped".into());
+        assert_eq!(
+            follow.next(&failed),
+            [Input::Failed(
+                Failure::Save,
+                Some("screen recording stopped".into())
+            )]
+        );
+        assert_eq!(
+            follow.asked_by(),
+            AskedBy::Screenshots { record: true },
+            "kept until the follow thread shows its helper"
+        );
+
+        let mut follow = Follow::default();
+        let mut clip = recording("a");
+        clip.recording.as_mut().unwrap().clip = true;
+        follow.next(&clip);
+        follow.next(&finishing("a", Stage::Stopping, false));
+        assert_eq!(
+            follow.asked_by(),
+            AskedBy::Capture,
+            "a folded clip leaves nothing behind"
+        );
     }
 
     #[test]
@@ -558,14 +855,32 @@ mod tests {
         follow.next(&recording("a"));
         assert_eq!(
             follow.next(&silent(None)),
-            [Input::NothingHeard, Input::Stage(Stage::Done)]
+            [Input::NothingHeard, written("a", false)]
         );
         let mut follow = Follow::default();
         follow.next(&recording("a"));
         assert_eq!(
             follow.next(&silent(Some("Transcriber unavailable."))),
-            [Input::Stage(Stage::Done)],
+            [written("a", false)],
             "no transcript at all isn't silence"
+        );
+    }
+
+    #[test]
+    fn a_capture_whose_copy_failed_says_so() {
+        let mut uncopied = settled("a", Stage::Done);
+        uncopied.last.as_mut().unwrap().copy_error = Some("pasteboard refused".into());
+        let mut follow = Follow::default();
+        follow.next(&recording("a"));
+        assert_eq!(
+            follow.next(&uncopied),
+            [Input::CopyFailed, written("a", false)]
+        );
+        let mut follow = Follow::default();
+        follow.next(&recording("a"));
+        assert_eq!(
+            follow.next(&settled("a", Stage::Done)),
+            [written("a", false)]
         );
     }
 
@@ -637,19 +952,14 @@ mod tests {
     }
 
     #[test]
-    fn the_shortcuts_recording_shows_its_chips_until_work_starts() {
+    fn the_shortcuts_recording_shows_no_target_chips() {
         let mut follow = Follow::default();
         let mut a = recording("a");
-        a.recording.as_mut().unwrap().target = TargetKind::Pointer;
-        assert_eq!(
-            follow.next(&a),
-            [Input::Stage(Stage::Recording), Input::Chips]
-        );
+        a.recording.as_mut().unwrap().target = crate::capture_host::TargetKind::Pointer;
+        assert_eq!(follow.next(&a), [Input::Stage(Stage::Recording)]);
         a.recording.as_mut().unwrap().worked = true;
         assert_eq!(follow.next(&a), [Input::Worked]);
-        assert_eq!(follow.next(&a), [], "work folds the chips once");
-        // A chip discarded it: nothing settles. The capsule is the picker
-        // by then, which a gone recording leaves alone (flow's test).
+        assert_eq!(follow.next(&a), []);
         assert_eq!(follow.next(&CaptureSnapshot::default()), [Input::Gone]);
         assert_eq!(follow.next(&CaptureSnapshot::default()), []);
     }
@@ -695,7 +1005,7 @@ mod tests {
         assert_eq!(follow.next(&c_failed), []);
         assert_eq!(
             follow.next(&settled("b", Stage::Done)),
-            [Input::Stage(Stage::Done)]
+            [written("b", false)]
         );
     }
 
@@ -719,6 +1029,7 @@ mod tests {
             session: format!("ses_{name}"),
             name: name.into(),
             why: why.into(),
+            directory: None,
         }
     }
 
@@ -728,6 +1039,7 @@ mod tests {
             answer,
             delivery,
             offer: None,
+            rule_match: None,
         });
         snapshot
     }
@@ -738,30 +1050,35 @@ mod tests {
         follow.next(&recording("a"));
         assert_eq!(
             follow.next(&routed("a", RouteAnswer::Looking, None)),
-            [Input::Stage(Stage::Done)]
+            [written("a", true)]
         );
         let rule = || RouteAnswer::Rule {
             to: dest("SEER", "rule"),
             suggested: vec![dest("HEX", "last sent")],
             recent: vec![dest("HOME", "yesterday")],
             site: Some("seer.example.com".into()),
+            by: crate::capture_host::AutoSendBy::Rule,
         };
         // The router sends a rule's answer at once.
         let sending = || Some(RouteDelivery::Sending { to: "SEER".into() });
         assert_eq!(
             follow.next(&routed("a", rule(), sending())),
-            [Input::Routed(Route::Rule {
-                to: Dest::new("SEER", "rule").session("ses_SEER"),
-                suggested: vec![
-                    Dest::new("SEER", "rule").session("ses_SEER"),
-                    Dest::new("HEX", "last sent").session("ses_HEX"),
-                ],
-                recent: vec![Dest::new("HOME", "yesterday").session("ses_HOME")],
-                site: Some("seer.example.com".into()),
-            })]
+            [
+                Input::Routed(Route::Rule {
+                    to: Dest::new("SEER", "rule").session("ses_SEER"),
+                    suggested: vec![
+                        Dest::new("SEER", "rule").session("ses_SEER"),
+                        Dest::new("HEX", "last sent").session("ses_HEX"),
+                    ],
+                    recent: vec![Dest::new("HOME", "yesterday").session("ses_HOME")],
+                    site: Some("seer.example.com".into()),
+                    by: crate::capture_host::AutoSendBy::Rule,
+                }),
+                Input::Sending
+            ]
         );
         assert_eq!(follow.next(&routed("a", rule(), sending())), []);
-        // Sent settles it (the list shortcut no longer brings it back) and
+        // Sent settles it (Send to… no longer brings it back) and
         // sounds Sent.
         let sent = Some(RouteDelivery::Sent { to: "SEER".into() });
         assert_eq!(follow.next(&routed("a", rule(), sent)), [Input::Settled]);
@@ -814,7 +1131,7 @@ mod tests {
     fn a_cabled_phone_shows_its_chip() {
         let mut follow = Follow::default();
         let mut snapshot = CaptureSnapshot {
-            phone: Some("Kit's iPhone".into()),
+            phone: Some("Alex's iPhone".into()),
             ..CaptureSnapshot::default()
         };
         assert_eq!(follow.next(&snapshot), [Input::Phone(true)]);

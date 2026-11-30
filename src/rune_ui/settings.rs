@@ -7,41 +7,26 @@ use std::time::{Duration, Instant};
 use rune::{Edge, El, Key, KeyEvent, Transition, Tx, col, row, spacer, text};
 
 use super::controls::{
-    ButtonKind, CardRow, Choice, DESCRIPTION, DEVICE_SELECT_WIDTH, KEY_GAP, KeySize, METRICS,
-    Paint, button, described_row, fixed_select, folding, icon_button, key_tray, keycap, keycaps,
-    link_row, note, page, pulsing_dot, section, section_with, segmented, select, select_sized,
-    setting_row, sheet_button, status_dot, text_field, toggle_row, tray_roll,
+    ButtonKind, Choice, DESCRIPTION, KEY_GAP, KeySize, METRICS, Paint, button, keycap, note,
+    pulsing_dot, section, setting_row, status_dot,
 };
-use super::lists::{PermissionControl, permission_control, slider};
-use super::platform::PlatformRequest;
+use super::host;
 use super::{Menu, Request, Service, ShortcutTarget, Ui};
-use super::{explainer, host};
-use crate::app_settings::{
-    AppSettings, HotkeyBinding, HotkeyKey, HotkeyModifiers, IndicatorPosition, KeyboardModelChoice,
-    ModifierSide, RecordingAudioBehavior, UpdateChannel,
+use crate::app_settings::{AppSettings, HotkeyBinding, HotkeyKey, HotkeyModifiers, ModifierSide};
+use crate::desktop::host::{
+    DesktopAction, DesktopGrantedShortcut, DesktopShortcut, DesktopUpdateStatus,
 };
-use crate::desktop_host::{
-    DesktopAction, DesktopGrantedShortcut, DesktopShortcut, DesktopShortcuts, DesktopUpdateStatus,
-};
-use crate::desktop_i18n::{tr, tr_fill, tr_named};
+use crate::desktop::i18n::{tr, tr_fill};
 use crate::dictation::ShortcutMode;
-use crate::keyboard_model_switching::InputSource;
-use crate::onboarding::PermissionKind;
-use crate::transcription_models::{self, ModelPreparationStage};
+use crate::transcription::models::{self as transcription_models, ModelPreparationStage};
+
+mod grants;
+
+pub(super) use self::grants::{gnome_clash_note, granted};
+use self::grants::{on_gnome, portal_grant};
 
 static CHECK: &rune::Icon = &rune_theme_opencode::icons::CHECK_SMALL;
 
-const SOUND_VOLUME_STEPS: [(&str, f32); 5] = [
-    ("Off", 0.0),
-    ("25%", 0.25),
-    ("50%", 0.5),
-    ("75%", 0.75),
-    ("100%", 1.0),
-];
-const SOUND_THEMES: [(&str, crate::feedback::SoundTheme); 2] = [
-    ("Signature", crate::feedback::SoundTheme::Signature),
-    ("Classic", crate::feedback::SoundTheme::Classic),
-];
 /// How long a newly saved shortcut shows "Saved".
 const SAVED_FOR: Duration = Duration::from_secs(1);
 /// How long to wait for the service to start a requested shortcut edit.
@@ -169,13 +154,82 @@ pub(super) fn on_key(ui: &mut Ui, event: &KeyEvent, _: &mut Tx) -> bool {
         return true;
     }
     if host::RECORDS_KEY_EVENTS {
-        record(ui, target, recorded_binding(event));
+        match event.key {
+            Key::Modifier { modifier, pressed } => {
+                modifier_alone(ui, modifier, pressed, event.mods)
+            }
+            _ => record(ui, target, recorded_binding(event)),
+        }
     }
     true
 }
 
+/// Where the window records key events (Linux), a modifier pressed on its
+/// own shows among the held keys, and releasing them all without a key
+/// says why Linux can't bind that and what it can: a key with them. The
+/// GlobalShortcuts portal and X11 grabs take a key plus modifiers, never a
+/// modifier alone or one side of it.
+fn modifier_alone(ui: &mut Ui, modifier: rune::Modifier, pressed: bool, mods: rune::Mods) {
+    let Capture::Listening { message, held, .. } = &mut ui.capture else {
+        return;
+    };
+    if pressed {
+        use rune::Modifier as M;
+        let slot = match modifier {
+            M::ControlLeft | M::ControlRight => &mut held.control,
+            M::AltLeft | M::AltRight => &mut held.option,
+            M::ShiftLeft | M::ShiftRight => &mut held.shift,
+            M::SuperLeft | M::SuperRight => &mut held.command,
+            _ => return,
+        };
+        let side = match modifier.side() {
+            Some(rune::KeySide::Left) => ModifierSide::Left,
+            Some(rune::KeySide::Right) => ModifierSide::Right,
+            None => ModifierSide::Either,
+        };
+        *slot = Some(match (*slot, side) {
+            (Some(ModifierSide::Left), ModifierSide::Right)
+            | (Some(ModifierSide::Right), ModifierSide::Left) => ModifierSide::Both,
+            (Some(current), _) => current,
+            (None, side) => side,
+        });
+        *message = None;
+        return;
+    }
+    if mods.ctrl || mods.alt || mods.shift || mods.logo {
+        return;
+    }
+    let peak = std::mem::take(held);
+    if !peak.is_empty() {
+        *message = Some(modifier_only_hint(peak));
+    }
+}
+
+/// The nearest chord Linux binds to modifiers held alone: the same
+/// modifiers, one side or either, with a key.
+pub(super) fn modifier_only_hint(peak: HotkeyModifiers) -> &'static str {
+    let both =
+        [peak.control, peak.option, peak.shift, peak.command].contains(&Some(ModifierSide::Both));
+    if both {
+        tr("Linux can't bind both sides. Use one with a key, like Space")
+    } else {
+        tr("Linux needs a key too. Hold these and press one, like Space")
+    }
+}
+
 /// Saves a recorded chord, or keeps listening with why it was rejected.
+/// Plain ⌫ (or Delete) turns a shortcut that can be off off.
 fn record(ui: &mut Ui, target: ShortcutTarget, binding: Result<HotkeyBinding, &'static str>) {
+    if can_turn_off(target) && binding.as_ref().is_ok_and(HotkeyBinding::is_bare_erase) {
+        cancel_capture(ui);
+        if ui.update(|settings| turn_off(settings, target)) {
+            ui.capture = Capture::Saved {
+                target,
+                until: None,
+            };
+        }
+        return;
+    }
     let message = match binding.and_then(|binding| {
         validate(&ui.settings, target, &binding)?;
         Ok(binding)
@@ -226,7 +280,7 @@ pub(super) fn hold(ui: &mut Ui, modifiers: HotkeyModifiers) {
     }
 }
 
-fn begin_capture(ui: &mut Ui, target: ShortcutTarget) {
+pub(super) fn begin_capture(ui: &mut Ui, target: ShortcutTarget) {
     if let Capture::Listening { target: active, .. } = ui.capture {
         cancel_capture(ui);
         if active == target {
@@ -265,6 +319,13 @@ pub(super) fn recorded_binding(event: &KeyEvent) -> Result<HotkeyBinding, &'stat
         Key::Down => "down".into(),
         Key::Home => "home".into(),
         Key::End => "end".into(),
+        Key::PageUp => "pageup".into(),
+        Key::PageDown => "pagedown".into(),
+        Key::Insert => "insert".into(),
+        Key::PrintScreen => "print".into(),
+        Key::ContextMenu => "menu".into(),
+        Key::Pause => "pause".into(),
+        Key::ScrollLock => "scrolllock".into(),
         _ => return Err(tr("Unsupported key")),
     };
     let held = |down: bool| down.then_some(ModifierSide::Either);
@@ -275,7 +336,14 @@ pub(super) fn recorded_binding(event: &KeyEvent) -> Result<HotkeyBinding, &'stat
         command: held(event.mods.logo),
         function: false,
     };
-    if modifiers.is_empty() && !matches!(event.key, Key::Function(_)) {
+    // The § key alone, and Menu, Pause, or Scroll Lock, are checked against
+    // their Labs toggles in `validate` (Linux).
+    let lone_labs_key = cfg!(target_os = "linux")
+        && (HotkeyKey::section_name(&name) || HotkeyKey::special_name(&name));
+    // Plain ⌫ or Delete turns an optional shortcut off (`record`);
+    // `validate` refuses it as a binding.
+    let erase = matches!(event.key, Key::Backspace | Key::Delete);
+    if modifiers.is_empty() && !matches!(event.key, Key::Function(_)) && !lone_labs_key && !erase {
         return Err(tr("Add a modifier"));
     }
     Ok(HotkeyBinding {
@@ -289,31 +357,37 @@ pub(super) fn validate(
     target: ShortcutTarget,
     binding: &HotkeyBinding,
 ) -> Result<(), &'static str> {
-    host::validate_hotkey(target, binding)?;
-    if conflicts(settings, target, binding) {
-        return Err(tr("Already in use"));
-    }
-    Ok(())
+    use crate::app_settings::{ShortcutRefusal, ShortcutValidationError, validate_shortcut};
+    let slot = super::shortcut_rule::slot_of(target);
+    validate_shortcut(settings, settings, slot, binding, |_, binding| {
+        host::validate_hotkey(target, binding)
+    })
+    .map_err(|error| match error {
+        ShortcutValidationError::Host(message) => message,
+        ShortcutValidationError::Policy(refusal) => match refusal {
+            ShortcutRefusal::BarePrimaryClick
+            | ShortcutRefusal::BareErase
+            | ShortcutRefusal::NeedsSectionKeyLab
+            | ShortcutRefusal::NeedsNavigationKeyLab { .. }
+            | ShortcutRefusal::NeedsSpecialKeysLab { alone: true, .. }
+            | ShortcutRefusal::NeedsModifierForKey { .. } => tr("Add a modifier"),
+            ShortcutRefusal::NeedsMouseShortcutsLab
+            | ShortcutRefusal::NeedsMicrophoneKeyLab
+            | ShortcutRefusal::MicrophoneKeyOnScreenshot
+            | ShortcutRefusal::NeedsSpecialKeysLab { alone: false, .. } => tr("Unsupported key"),
+            ShortcutRefusal::InUse => tr("Already in use"),
+        },
+    })
 }
 
 /// Whether `binding` overlaps a shortcut `target` must not share: the other
-/// active shortcuts and, where meetings exist (macOS), meeting paste.
+/// active shortcuts.
 pub(super) fn conflicts(
     settings: &AppSettings,
     target: ShortcutTarget,
     binding: &HotkeyBinding,
 ) -> bool {
-    use crate::app_settings::HotkeySlot;
-    let slot = match target {
-        ShortcutTarget::Dictation => HotkeySlot::Dictation,
-        ShortcutTarget::VoiceAction => HotkeySlot::VoiceAction,
-        ShortcutTarget::PasteLast => HotkeySlot::PasteLast,
-        #[cfg(hex_capture)]
-        ShortcutTarget::Capture => HotkeySlot::Capture,
-        #[cfg(hex_capture)]
-        ShortcutTarget::CaptureList => HotkeySlot::CaptureList,
-    };
-    settings.hotkey_in_use(slot, binding)
+    settings.hotkey_in_use(super::shortcut_rule::slot_of(target), binding)
 }
 
 pub(super) fn desktop_shortcut(binding: &HotkeyBinding) -> DesktopShortcut {
@@ -333,15 +407,7 @@ pub(super) fn desktop_shortcut(binding: &HotkeyBinding) -> DesktopShortcut {
 }
 
 pub(super) fn binding(settings: &AppSettings, target: ShortcutTarget) -> Option<&HotkeyBinding> {
-    match target {
-        ShortcutTarget::Dictation => Some(&settings.dictation_hotkey),
-        ShortcutTarget::PasteLast => settings.paste_last_hotkey.as_ref(),
-        ShortcutTarget::VoiceAction => Some(&settings.edit_hotkey),
-        #[cfg(hex_capture)]
-        ShortcutTarget::Capture => Some(&settings.capture.hotkey),
-        #[cfg(hex_capture)]
-        ShortcutTarget::CaptureList => Some(&settings.capture.list_hotkey),
-    }
+    super::shortcut_rule::slot_of(target).get(settings)
 }
 
 pub(super) fn set_binding(
@@ -349,36 +415,58 @@ pub(super) fn set_binding(
     target: ShortcutTarget,
     binding: HotkeyBinding,
 ) {
-    match target {
-        ShortcutTarget::Dictation => settings.dictation_hotkey = binding,
-        ShortcutTarget::PasteLast => settings.paste_last_hotkey = Some(binding),
-        ShortcutTarget::VoiceAction => settings.edit_hotkey = binding,
-        #[cfg(hex_capture)]
-        ShortcutTarget::Capture => settings.capture.hotkey = binding,
-        #[cfg(hex_capture)]
-        ShortcutTarget::CaptureList => settings.capture.list_hotkey = binding,
+    super::shortcut_rule::slot_of(target).set(settings, binding);
+}
+
+/// The shortcuts in General and Output that can be off: plain ⌫ while
+/// recording one turns it off.
+pub(super) fn can_turn_off(target: ShortcutTarget) -> bool {
+    super::shortcut_rule::slot_of(target).can_turn_off()
+}
+
+/// Turns off a shortcut [`can_turn_off`] allows; others keep their binding.
+pub(super) fn turn_off(settings: &mut AppSettings, target: ShortcutTarget) {
+    super::shortcut_rule::slot_of(target).turn_off(settings);
+}
+
+/// A shortcut row's Reset: puts `default` back as `target`'s
+/// shortcut under the rules a recorded one meets. A default another
+/// shortcut already uses changes nothing and opens the recorder with the
+/// usual conflict, so another can be recorded.
+pub(super) fn restore_default(ui: &mut Ui, target: ShortcutTarget, default: HotkeyBinding) {
+    match validate(&ui.settings, target, &default) {
+        Ok(()) => {
+            cancel_capture(ui);
+            ui.update(|settings| set_binding(settings, target, default.clone()));
+        }
+        Err(message) => {
+            if !matches!(ui.capture, Capture::Listening { target: active, .. } if active == target)
+            {
+                begin_capture(ui, target);
+            }
+            if let Capture::Listening { message: shown, .. } = &mut ui.capture {
+                *shown = Some(message);
+            }
+        }
     }
 }
 
-fn sound_volume_index(settings: &AppSettings) -> usize {
-    if !settings.sound_effects {
-        return 0;
+/// The tone volume the slider shows: zero while tones are off.
+pub(super) fn sound_volume(settings: &AppSettings) -> f32 {
+    if settings.sound_effects {
+        settings.sound_effect_volume.clamp(0.0, 1.0)
+    } else {
+        0.0
     }
-    SOUND_VOLUME_STEPS[1..]
-        .iter()
-        .enumerate()
-        .min_by(|(_, (_, left)), (_, (_, right))| {
-            (settings.sound_effect_volume - left)
-                .abs()
-                .total_cmp(&(settings.sound_effect_volume - right).abs())
-        })
-        .map_or(0, |(index, _)| index + 1)
 }
 
 pub(super) fn toggle_menu(ui: &mut Ui, menu: Menu) {
     ui.open = (ui.open != Some(menu)).then_some(menu);
-    if matches!(ui.open, Some(Menu::Microphone | Menu::TourMicrophone)) {
+    if matches!(ui.open, Some(Menu::Microphone)) {
         refresh_microphones(ui);
+    }
+    if matches!(ui.open, Some(Menu::Pick("meeting-audio-source"))) {
+        super::meetings::audio_source::refresh(ui);
     }
 }
 
@@ -485,49 +573,27 @@ pub(super) fn error_notes(p: Paint, error: &str) -> [El; 2] {
     ]
 }
 
-/// General: the missing permissions, the listener (Windows and Linux), then
-/// the Dictation (with its Advanced disclosure), Output, and Application
-/// cards. Features' own settings live in their panes; updates live under
-/// the sidebar's version.
-pub(super) fn pane(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
-    use super::platform_settings as os;
-    let mut content = page("content")
-        .children(os::permissions_section(ui, p))
-        .children(os::error_section(ui, p));
-    if ui.platform.caps.listener_control {
-        content = content.child(listener_card(ui, p));
-    }
-    if !ui.records_shortcuts() {
-        content = content.child(desktop_commands(ui, p));
-    }
-    #[cfg(target_os = "linux")]
-    if ui.platform.caps.os == super::platform::Os::Linux {
-        content = content.children(super::providers::last_result(ui, p));
-        content = content.child(super::providers::view(ui, p));
-    }
-    content = content
-        .child(dictation_section(ui, p, layer))
-        .children(
-            ui.platform
-                .vocabulary
-                .then(|| super::vocabulary::section_view(ui, p)),
-        )
-        .child(output_section(ui, p))
-        .child(application_section(ui, p, layer));
-    super::scroll_body("scroll", content)
-}
-
-fn listener_card(ui: &Ui, p: Paint) -> El {
+pub(super) fn listener_card(ui: &Ui, p: Paint) -> (String, El) {
     let running = ui.running();
     let status = match &ui.view {
-        Some(view) => tr(&view.listener.status).to_string(),
+        Some(view) => tr(view.listener.status.name()).to_string(),
         None if matches!(ui.service, Service::Fixture(_)) || ui.connection_error.is_some() => {
             tr("Service disconnected").to_string()
         }
         None => tr("Connecting…").to_string(),
     };
-    let shortcut = ui.settings.dictation_hotkey.keycaps().join("+");
+    // The key the desktop granted, which it may have changed in its own
+    // settings (#723), else the one Hex records.
+    let shortcut = match portal_grant(ui, ShortcutTarget::Dictation) {
+        Some(DesktopGrantedShortcut {
+            trigger: Some(trigger),
+            ..
+        }) => trigger.clone(),
+        _ => ui.settings.dictation_hotkey.keycaps().join("+"),
+    };
+    let no_model = super::general::missing_model(ui).is_some();
     let hint = match (running, ui.settings.shortcut_mode) {
+        _ if no_model => tr("Hex can't dictate until a speech model is installed").to_string(),
         _ if !ui.records_shortcuts() => {
             tr("Ready anywhere · Use your desktop's shortcuts to dictate").to_string()
         }
@@ -538,11 +604,29 @@ fn listener_card(ui: &Ui, p: Paint) -> El {
         (true, ShortcutMode::Hold) => tr_fill("Ready anywhere · Hold {} to dictate", &shortcut),
         (false, _) => tr_fill("Enable Hex to dictate into any app with {}", &shortcut),
     };
+    let search = format!("{status} {hint} {} {}", tr("Enable"), tr("Disable"));
     let failure = ui
         .view
         .as_ref()
-        .and_then(|view| view.listener.warning.clone())
-        .map(|failure| tr_fill("Last dictation failed: {}", &failure));
+        .and_then(|view| {
+            view.listener
+                .warning
+                .as_deref()
+                .or(view.listener.last_failure.as_deref())
+        })
+        .map(|failure| {
+            let explanation = crate::desktop::activity::failure_explanation(failure);
+            (
+                tr_fill("Last dictation failed: {}", &explanation),
+                p.danger(),
+            )
+        })
+        .or_else(|| {
+            ui.view
+                .as_ref()
+                .and_then(|view| view.listener.notice.clone())
+                .map(|notice| (notice, p.warning()))
+        });
     let error = ui
         .error
         .clone()
@@ -552,11 +636,12 @@ fn listener_card(ui: &Ui, p: Paint) -> El {
                 .as_ref()
                 .and_then(|view| view.operation_error.clone())
         });
+    let action_label = if running { tr("Disable") } else { tr("Enable") };
     let action = if running {
         button(
             p,
             "toggle-listening",
-            tr("Disable"),
+            action_label,
             ButtonKind::Secondary,
             |ui: &mut Ui, _| ui.send(Request::Desktop(DesktopAction::StopListening)),
         )
@@ -564,7 +649,7 @@ fn listener_card(ui: &Ui, p: Paint) -> El {
         button(
             p,
             "toggle-listening",
-            tr("Enable"),
+            action_label,
             ButtonKind::Primary,
             |ui: &mut Ui, _| ui.send(Request::Desktop(DesktopAction::StartListening)),
         )
@@ -576,7 +661,11 @@ fn listener_card(ui: &Ui, p: Paint) -> El {
         .py(8.0)
         .gap(12.0)
         .center_y()
-        .child(status_dot(if running { p.success() } else { p.muted() }))
+        .child(status_dot(if running && !no_model {
+            p.success()
+        } else {
+            p.muted()
+        }))
         .child(
             col()
                 .key("copy")
@@ -593,14 +682,14 @@ fn listener_card(ui: &Ui, p: Paint) -> El {
                     text(hint)
                         .key("hint")
                         .font(DESCRIPTION)
-                        .color(p.muted())
+                        .color(if no_model { p.danger() } else { p.muted() })
                         .wrap(),
                 )
-                .children(failure.map(|failure| {
+                .children(failure.map(|(failure, color)| {
                     text(failure)
                         .key("failure")
                         .font(DESCRIPTION)
-                        .color(p.danger())
+                        .color(color)
                         .wrap()
                 })),
         )
@@ -609,44 +698,13 @@ fn listener_card(ui: &Ui, p: Paint) -> El {
     if let Some(error) = error {
         rows.extend(error_notes(p, &error));
     }
-    section(p, "listening", tr("Status"), rows)
-}
-
-/// What a shortcuts portal granted for `target`, since the desktop decides
-/// which trigger Hex actually gets.
-pub(super) fn granted(ui: &Ui, p: Paint, target: ShortcutTarget) -> Option<(String, rune::Color)> {
-    Some(match portal_grant(ui, target)? {
-        DesktopGrantedShortcut {
-            trigger: Some(trigger),
-            ..
-        } => (tr_fill("Your desktop granted {}", trigger), p.muted()),
-        DesktopGrantedShortcut { trigger: None, .. } => (
-            tr("Your desktop did not grant this shortcut").to_string(),
-            p.danger(),
-        ),
-    })
-}
-
-fn portal_grant(ui: &Ui, target: ShortcutTarget) -> Option<&DesktopGrantedShortcut> {
-    let Some(DesktopShortcuts::Portal(granted)) = ui.shortcuts() else {
-        return None;
-    };
-    let name = match target {
-        ShortcutTarget::Dictation => "Dictation",
-        ShortcutTarget::PasteLast => "Paste last dictation",
-        ShortcutTarget::VoiceAction => "Voice Action",
-        #[cfg(hex_capture)]
-        ShortcutTarget::Capture => "Capture",
-        #[cfg(hex_capture)]
-        ShortcutTarget::CaptureList => "Send-to list",
-    };
-    granted.iter().find(|shortcut| shortcut.name == name)
+    (search, section(p, "listening", tr("Status"), rows))
 }
 
 /// The desktop kept `target`'s shortcut for itself: the note under its row.
 pub(super) fn refused_note(ui: &Ui, p: Paint, target: ShortcutTarget) -> Option<El> {
     portal_grant(ui, target)
-        .is_some_and(|shortcut| shortcut.trigger.is_none())
+        .is_some_and(|shortcut| shortcut.trigger.is_none() && !shortcut.unconfirmed)
         .then(|| {
             note(
                 "refused",
@@ -660,137 +718,9 @@ pub(super) fn refused_note(ui: &Ui, p: Paint, target: ShortcutTarget) -> Option<
         })
 }
 
-/// The desktop's own dialog for the shortcuts its portal bound, where the
-/// user changes a trigger the desktop kept from an earlier binding.
-fn configure_shortcuts_row(ui: &Ui, p: Paint) -> Option<El> {
-    ui.view
-        .as_ref()
-        .is_some_and(|view| view.listener.shortcuts_configurable)
-        .then(|| {
-            setting_row(
-                p,
-                "configure-shortcuts",
-                tr("Desktop shortcuts"),
-                Some(tr("Change the keys your desktop gave Hex")),
-                button(
-                    p,
-                    "configure-shortcuts-control",
-                    tr("Open"),
-                    ButtonKind::Secondary,
-                    |ui: &mut Ui, _| ui.send(Request::Desktop(DesktopAction::ConfigureShortcuts)),
-                ),
-            )
-        })
-}
-
-/// One recordable shortcut beside its recorder, with what a shortcuts
-/// portal granted for it.
-fn shortcut_row(ui: &Ui, p: Paint, target: ShortcutTarget) -> El {
-    let (key, title) = match target {
-        ShortcutTarget::Dictation => ("dictation-shortcut", tr("Shortcut")),
-        ShortcutTarget::PasteLast => ("paste-last", tr("Paste last dictation")),
-        ShortcutTarget::VoiceAction => ("voice-action-shortcut", tr("Voice Action")),
-        #[cfg(hex_capture)]
-        ShortcutTarget::Capture => ("capture-shortcut", tr("Shortcut")),
-        #[cfg(hex_capture)]
-        ShortcutTarget::CaptureList => ("capture-list-shortcut", tr("Send-to list")),
-    };
-    described_row(
-        p,
-        key,
-        title,
-        granted(ui, p, target),
-        shortcut_control(ui, p, target),
-    )
-}
-
-/// The side picker (macOS), the shortcut's keys in their tray, the
-/// recorder, and Clear for Paste last. The recorder keeps one width through
-/// every state, so the keys and the picker hold still; a new shortcut of
-/// another width moves them together on one spring.
-const CONTROL_GAP: f32 = 8.0;
-/// The key tray keeps a little more room on each side than the controls
-/// keep between them.
-const TRAY_GAP: f32 = CONTROL_GAP + 4.0;
-
-pub(super) fn shortcut_control(ui: &Ui, p: Paint, target: ShortcutTarget) -> El {
-    let key = match target {
-        ShortcutTarget::Dictation => "dictation-shortcut-control",
-        ShortcutTarget::PasteLast => "paste-last-control",
-        ShortcutTarget::VoiceAction => "voice-action-shortcut-control",
-        #[cfg(hex_capture)]
-        ShortcutTarget::Capture => "capture-shortcut-control",
-        #[cfg(hex_capture)]
-        ShortcutTarget::CaptureList => "capture-list-shortcut-control",
-    };
-    let picker = super::platform_settings::side_selector(ui, p, target);
-    // The picker hangs off the keys' left edge in the room its margin
-    // keeps, so both stay put while either changes; a leaving picker fades
-    // where it stands.
-    let room = picker.as_ref().map_or(0.0, |_| {
-        super::platform_settings::SIDE_PICKER_WIDTH + TRAY_GAP
-    });
-    let keys = match binding(&ui.settings, target) {
-        Some(binding) => keycaps(
-            p,
-            "keys",
-            &shortcut_caps(
-                binding,
-                super::platform_settings::picked_side(ui, target).is_some(),
-            ),
-        ),
-        None => key_tray(
-            p,
-            "keys",
-            KeySize::Small,
-            // Off trades places with the keys by rolling, never fading
-            // over them.
-            [row()
-                .key("off")
-                .h(KeySize::Small.height())
-                .px(5.0)
-                .center()
-                .transition(tray_roll())
-                .child(
-                    text(tr("Off"))
-                        .key("label")
-                        .font(DESCRIPTION)
-                        .color(p.faint()),
-                )],
-        ),
-    };
-    let mut control = row()
-        .key(key)
-        .gap(CONTROL_GAP)
-        .center_y()
-        .motion(p.k.motion.control)
-        .child(
-            row()
-                .key("recorder-slot")
-                .ml(room)
-                .gap(TRAY_GAP)
-                .center_y()
-                .children(picker.map(|picker| picker.pin(Some(-room), Some(0.0), None, None)))
-                .child(keys)
-                .child(hotkey_control(ui, p, target)),
-        );
-    if target == ShortcutTarget::PasteLast && ui.settings.paste_last_hotkey.is_some() {
-        control = control.child(icon_button(
-            p,
-            "clear-paste-last",
-            &rune_theme_opencode::icons::TRASH,
-            tr("Clear shortcut"),
-            |ui: &mut Ui| {
-                ui.update(|settings| settings.paste_last_hotkey = None);
-            },
-        ));
-    }
-    control
-}
-
 /// Without a shortcuts portal the desktop's keybindings own every shortcut:
 /// the commands to bind there.
-fn desktop_commands(ui: &Ui, p: Paint) -> El {
+pub(super) fn desktop_commands(ui: &Ui, p: Paint) -> El {
     let mut rows = vec![
         note(
             "no-portal",
@@ -815,32 +745,80 @@ fn desktop_commands(ui: &Ui, p: Paint) -> El {
         ),
         command_row(
             p,
-            "cancel",
-            tr("Cancel dictation"),
-            tr("Discard the current recording"),
-            &["hex dictation cancel"],
-        ),
-        command_row(
-            p,
             "paste-last",
             tr("Paste last dictation"),
             tr("Re-paste the most recent dictation"),
             &["hex paste-last"],
         ),
+        command_row(
+            p,
+            "raw-dictation",
+            tr("Dictate without processing"),
+            tr("Paste your words as Hex heard them, skipping every step"),
+            &["hex dictation toggle --raw"],
+        ),
     ];
-    if ui.settings.voice_action.enabled {
+    // Annotate's shortcut goes through the same portal, so it needs a command
+    // here too while the feature is on.
+    #[cfg(hex_capture)]
+    if ui.platform.scrawl.is_some() && ui.settings.capture.enabled {
         rows.push(command_row(
             p,
-            "voice-action",
-            tr("Voice Action"),
-            tr("Hold to speak; selected text is included automatically"),
-            &["hex voice-action start", "hex voice-action stop"],
+            "annotate",
+            tr("Annotate"),
+            tr("Start and stop an annotation"),
+            &["hex annotate toggle"],
         ));
+    }
+    // GNOME without a shortcuts portal (GNOME 46 and older, #781): Hex writes
+    // the commands into GNOME's own custom shortcuts.
+    if on_gnome() {
+        rows.insert(1, gnome_shortcuts_row(ui, p));
     }
     section(p, "desktop-shortcuts", tr("Desktop shortcuts"), rows)
 }
 
-fn command_row(p: Paint, key: &str, title: &str, description: &str, commands: &[&str]) -> El {
+/// Adds or removes Hex's GNOME custom keyboard shortcuts.
+fn gnome_shortcuts_row(ui: &Ui, p: Paint) -> El {
+    let on = ui.settings.gnome_keyboard_shortcuts;
+    let description = if on {
+        tr(
+            "Added to GNOME Settings › Keyboard › Custom Shortcuts while Hex is enabled. GNOME runs them on the key press, so your dictation shortcut toggles dictation. Change the keys there.",
+        )
+    } else {
+        tr(
+            "Adds dictation, paste last and Annotate to GNOME Settings › Keyboard › Custom Shortcuts with your shortcuts. GNOME runs them on the key press, so dictation toggles.",
+        )
+    };
+    let action = button(
+        p,
+        "gnome-shortcuts-control",
+        if on {
+            tr("Remove")
+        } else {
+            tr("Add GNOME keyboard shortcuts")
+        },
+        ButtonKind::Secondary,
+        move |ui: &mut Ui, _| {
+            ui.update(|settings| settings.gnome_keyboard_shortcuts = !on);
+        },
+    );
+    setting_row(
+        p,
+        "gnome-shortcuts",
+        tr("GNOME keyboard shortcuts"),
+        Some(description),
+        action,
+    )
+}
+
+pub(super) fn command_row(
+    p: Paint,
+    key: &str,
+    title: &str,
+    description: &str,
+    commands: &[&str],
+) -> El {
     let lines = col()
         .key("commands")
         .gap(2.0)
@@ -854,221 +832,34 @@ fn command_row(p: Paint, key: &str, title: &str, description: &str, commands: &[
     setting_row(p, key, title, Some(description), lines)
 }
 
-/// The shortcut and how it triggers, the speech model, and the microphone.
-fn dictation_section(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
-    let settings = &ui.settings;
-    let mut rows: Vec<CardRow> = Vec::new();
-    if ui.records_shortcuts() {
-        rows.push(shortcut_row(ui, p, ShortcutTarget::Dictation).into());
-        rows.extend(refused_note(ui, p, ShortcutTarget::Dictation).map(CardRow::from));
-        rows.extend(configure_shortcuts_row(ui, p).map(CardRow::from));
+/// Lists keyboard input sources every few seconds while General shows the
+/// switching rows. The window lists them itself on Windows and Linux.
+#[cfg(not(target_os = "macos"))]
+pub(super) fn poll_input_sources(ui: &mut Ui, clock: f64) -> bool {
+    let switching =
+        ui.platform.caps.keyboard_model_switching && ui.settings.keyboard_model_switching.enabled;
+    if !switching {
+        let changed = !ui.platform.input_sources.is_empty();
+        ui.platform.input_sources.clear();
+        return changed;
     }
-    let toggle_mode = settings.shortcut_mode == ShortcutMode::Toggle;
-    rows.push(
-        link_row(
-            p,
-            "shortcut-mode",
-            tr("Shortcut mode"),
-            explainer::link(p),
-            segmented(
-                p,
-                "shortcut-mode-control",
-                &[tr("Hold"), tr("Toggle")],
-                usize::from(toggle_mode),
-                |ui, index| {
-                    let mode = if index == 1 {
-                        ShortcutMode::Toggle
-                    } else {
-                        ShortcutMode::Hold
-                    };
-                    if ui.settings.shortcut_mode != mode {
-                        ui.update(|settings| settings.shortcut_mode = mode);
-                    }
-                },
-            ),
-        )
-        .into(),
-    );
-    rows.push(folding(
-        "double-tap-fold",
-        (!toggle_mode).then(|| {
-            toggle_row(
-                p,
-                "double-tap",
-                tr("Double-tap to lock"),
-                None,
-                settings.double_tap_lock,
-                explainer::flip_lock,
-            )
-        }),
-    ));
-    let model = transcription_models::definition(settings.transcription.model);
-    let model_label = model.name.to_owned();
-    #[cfg(target_os = "linux")]
-    let model_label = settings
-        .cloud_transcription
-        .as_ref()
-        .map_or(model_label, |cloud| format!("Cloud · {}", cloud.model));
-    rows.push(
-        described_row(
-            p,
-            "transcription",
-            tr("Speech model"),
-            transcription_status(ui, p),
-            sheet_button(
-                p,
-                "transcription-control",
-                &model_label,
-                super::picker::open,
-            ),
-        )
-        .into(),
-    );
-    rows.push(super::picker::language_row(ui, p, layer).into());
-    let listed = ui.microphones.as_ref().ok();
-    let default_name = listed.and_then(|devices| devices.system_default.as_deref());
-    let missing = missing_microphone(ui);
-    // A MacBook's built-in microphone is off while its lid is closed.
-    let off = listed.and_then(|devices| devices.off_with_lid_closed.as_deref());
-    let saved_off = settings
-        .microphone
-        .as_deref()
-        .filter(|saved| off == Some(*saved));
-    // System default's choice, with the input it resolves to in faint text.
-    let system_detail = default_name.map(str::to_owned);
-    // The field always names the input in use, so a missing saved
-    // microphone shows the system default standing in for it.
-    let (microphone, microphone_detail) = match (&settings.microphone, missing.or(saved_off)) {
-        (Some(saved), None) => (saved.clone(), None),
-        _ => (tr("System default").to_owned(), system_detail),
-    };
-    let mac = ui.platform.caps.os == super::platform::Os::Macos;
-    let lid_note = |built_in: &str| match default_name {
-        Some(name) => tr_named(
-            "{built_in} is off while the lid is closed, so Hex listens to {input}",
-            &[("built_in", built_in), ("input", name)],
-        ),
-        None => tr_fill("{} is off while the lid is closed", built_in),
-    };
-    let microphone_note = listed.and_then(|devices| match &settings.microphone {
-        Some(_) if saved_off.is_some() => saved_off.map(lid_note),
-        Some(_) => missing.map(|saved| {
-            if mac {
-                tr_fill("{} isn't connected; using your Mac's input", saved)
-            } else {
-                tr_fill("{} isn't connected; using the system input", saved)
-            }
-        }),
-        None if devices.default_is_hex_microphone => default_name.map(|name| {
-            tr_fill(
-                "Hex Microphone is the system default, so Hex listens to {}",
-                name,
-            )
-        }),
-        None if devices.default_is_off_with_lid_closed => off.map(lid_note),
-        None => None,
-    });
-    let devices = microphone_choices(ui);
-    rows.push(
-        setting_row(
-            p,
-            "microphone",
-            tr("Microphone"),
-            microphone_note.as_deref(),
-            select_sized(
-                p,
-                "microphone-control",
-                &microphone,
-                microphone_detail.as_deref(),
-                ui.open == Some(Menu::Microphone),
-                devices,
-                |ui: &mut Ui| toggle_menu(ui, Menu::Microphone),
-                layer,
-                DEVICE_SELECT_WIDTH,
-            ),
-        )
-        .into(),
-    );
-    rows.push(folding(
-        "devices-error-fold",
-        match (ui.open, &ui.microphones) {
-            (Some(Menu::Microphone), Err(error)) => Some(note("devices-error", error, p.danger())),
-            _ => None,
-        },
-    ));
-    if model.supports_recognition_hints {
-        rows.push(
-            setting_row(
-                p,
-                "hints",
-                tr("Recognition hints"),
-                Some(tr("Names and terms to prime the speech model")),
-                text_field(
-                    p,
-                    "hints-field",
-                    &ui.hints,
-                    tr("Names and terms Whisper should expect, e.g. OpenCode, Effect…"),
-                    |ui: &mut Ui| &mut ui.hints,
-                    |ui: &mut Ui, _| {
-                        let hints = ui.hints.text.clone();
-                        ui.update(|settings| settings.transcription.recognition_hints = hints);
-                    },
-                ),
-            )
-            .into(),
-        );
+    if ui.pane != super::Pane::General
+        || !ui.live()
+        || !ui.window.as_ref().is_some_and(rune::AppHandle::is_visible)
+        || clock < ui.input_sources_listed_at + 2.0
+    {
+        return false;
     }
-    if ui.platform.caps.keyboard_model_switching {
-        rows.push(
-            toggle_row(
-                p,
-                "keyboard-model-switching",
-                tr("Switch model with keyboard language"),
-                Some(tr(
-                    "Changing input source selects its mapped model and language; manual choices still work",
-                )),
-                settings.keyboard_model_switching.enabled,
-                |ui| {
-                    ui.open = None;
-                    ui.update(|settings| {
-                        settings.keyboard_model_switching.enabled =
-                            !settings.keyboard_model_switching.enabled;
-                    });
-                },
-            )
-            .into(),
-        );
-        rows.push(folding(
-            "input-source-mappings",
-            if settings.keyboard_model_switching.enabled {
-                input_source_rows(ui, p, layer)
-            } else {
-                Vec::new()
-            },
-        ));
-    }
-    let pinned = advanced_in_use(settings);
-    rows.push(folding(
-        "advanced-fold",
-        if ui.advanced.unwrap_or(pinned) {
-            advanced_rows(ui, p)
-        } else {
-            Vec::new()
-        },
-    ));
-    // The toggle's word ends on the box's edge, its hover reaching past it.
-    section_with(
-        p,
-        "dictation",
-        tr("Dictation"),
-        advanced_toggle(ui, p, pinned).mr(-6.0),
-        rows,
-    )
+    ui.input_sources_listed_at = clock;
+    let listed = crate::keyboard_input_sources::enabled();
+    let changed = ui.platform.input_sources != listed;
+    ui.platform.input_sources = listed;
+    changed
 }
 
 /// One row per enabled input source: "Don't switch" or an installed model,
 /// then a language that model supports, as the Language row offers it.
-fn input_source_rows(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<El> {
+pub(super) fn input_source_rows(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<El> {
     ui.platform
         .input_sources
         .iter()
@@ -1081,147 +872,56 @@ fn input_source_rows(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> Vec<El> {
                 .get(&source.id)
                 .cloned();
             let source_id = source.id.clone();
-            let mut choices = vec![Choice {
-                label: tr("Don't switch").into(),
-                detail: None,
-                selected: mapped.is_none(),
-                choose: Box::new(move |ui| {
-                    ui.open = None;
-                    ui.update(|settings| {
-                        settings
-                            .keyboard_model_switching
-                            .mappings
-                            .remove(&source_id);
-                    });
-                }),
-            }];
-            choices.extend(transcription_models::MODELS.iter().filter_map(|model| {
-                let fallback = ui.settings.transcription_for_model(model.id).language;
-                if !model.available()
-                    || !matches!(model.runtime, transcription_models::ModelRuntime::Gguf(_))
-                    || !ui.picker.installed(model, &fallback)
-                {
-                    return None;
-                }
-                let language = match &mapped {
-                    Some(choice) if model.supports_language(&choice.language) => {
-                        choice.language.clone()
-                    }
-                    _ => source.language_for(model, &fallback),
-                };
-                let source_id = source.id.clone();
-                let id = model.id;
-                Some(Choice {
-                    label: model.name.into(),
-                    detail: None,
-                    selected: mapped.as_ref().is_some_and(|choice| choice.model == id),
-                    choose: Box::new(move |ui| {
-                        ui.open = None;
-                        ui.update(|settings| {
-                            settings.keyboard_model_switching.mappings.insert(
-                                source_id.clone(),
-                                KeyboardModelChoice {
-                                    model: id,
-                                    language: language.clone(),
-                                },
-                            );
-                        });
-                    }),
-                })
-            }));
-            let label = mapped.as_ref().map_or_else(
-                || tr("Don't switch").to_string(),
-                |choice| {
-                    let model = transcription_models::definition(choice.model);
-                    if ui.picker.installed(model, &choice.language) {
-                        model.name.into()
-                    } else {
-                        format!("{} · {}", model.name, tr("Not installed"))
-                    }
-                },
-            );
-            let mut controls = row().gap(8.0).center_y();
-            if let Some(choice) = &mapped {
-                controls =
-                    controls.child(input_source_language(ui, p, index, source, choice, layer));
-            }
-            setting_row(
+            let key = format!("input-source{index}");
+            let model_key = format!("input-source-model{index}");
+            let language_key = format!("input-source-language{index}");
+            super::speech_model::setting(
+                ui,
                 p,
-                &format!("input-source{index}"),
-                &source.name,
-                None,
-                controls.child(select(
-                    p,
-                    &format!("input-source-model{index}"),
-                    &label,
-                    ui.open == Some(Menu::InputSourceModel(index)),
-                    choices,
-                    move |ui| toggle_menu(ui, Menu::InputSourceModel(index)),
-                    layer,
-                )),
+                super::speech_model::SpeechRow {
+                    key: &key,
+                    model_key: &model_key,
+                    language_key: &language_key,
+                    title: &source.name,
+                    description: None,
+                    choice: mapped,
+                    empty_label: tr("Don't switch"),
+                    model_menu: Menu::InputSourceModel(index),
+                    language_menu: Menu::InputSourceLanguage(index),
+                },
+                |model, fallback| source.language_for(model, fallback),
+                move |ui, choice| {
+                    ui.update(|settings| match choice {
+                        Some(choice) => {
+                            settings
+                                .keyboard_model_switching
+                                .mappings
+                                .insert(source_id.clone(), choice);
+                        }
+                        None => {
+                            settings
+                                .keyboard_model_switching
+                                .mappings
+                                .remove(&source_id);
+                        }
+                    });
+                },
+                layer,
             )
         })
         .collect()
 }
 
-/// A mapped source's language: a select, or fixed for one-language models.
-fn input_source_language(
-    ui: &Ui,
-    p: Paint,
-    index: usize,
-    source: &InputSource,
-    choice: &KeyboardModelChoice,
-    layer: &mut Vec<El>,
-) -> El {
-    let key = format!("input-source-language{index}");
-    let current = transcription_models::language_name(&choice.language);
-    let codes = transcription_models::definition(choice.model).language_choices();
-    if codes.len() <= 1 {
-        return fixed_select(p, &key, current);
-    }
-    let choices = codes
-        .into_iter()
-        .map(|code| {
-            let source_id = source.id.clone();
-            let model = choice.model;
-            Choice {
-                label: transcription_models::language_name(code).to_owned(),
-                detail: None,
-                selected: code == choice.language,
-                choose: Box::new(move |ui: &mut Ui| {
-                    ui.open = None;
-                    ui.update(|settings| {
-                        settings.keyboard_model_switching.mappings.insert(
-                            source_id.clone(),
-                            KeyboardModelChoice {
-                                model,
-                                language: code.to_owned(),
-                            },
-                        );
-                    });
-                }),
-            }
-        })
-        .collect();
-    select(
-        p,
-        &key,
-        current,
-        ui.open == Some(Menu::InputSourceLanguage(index)),
-        choices,
-        move |ui| toggle_menu(ui, Menu::InputSourceLanguage(index)),
-        layer,
-    )
-}
-
 /// The speech model row's description: preparation progress or its error.
-fn transcription_status(ui: &Ui, p: Paint) -> Option<(String, rune::Color)> {
+pub(super) fn transcription_status(ui: &Ui, p: Paint) -> Option<(String, rune::Color)> {
     let transcription = &ui.view.as_ref()?.transcription;
     if let Some(error) = &transcription.error {
         return Some((error.clone(), p.danger()));
     }
-    let model = transcription.preparing?;
-    let name = transcription_models::definition(model).name;
+    let Some(model) = transcription.preparing else {
+        return super::model_import::selection_notice(ui).map(|notice| (notice, p.warning()));
+    };
+    let name = transcription_models::definition(model).name.to_string();
     let stage = match transcription.preparation_stage {
         Some(ModelPreparationStage::Verifying) => tr("Verifying model").to_string(),
         Some(ModelPreparationStage::Loading) => tr("Loading model").to_string(),
@@ -1236,7 +936,7 @@ fn transcription_status(ui: &Ui, p: Paint) -> Option<(String, rune::Color)> {
 
 /// What a recorder shows; each change rolls up into it from below.
 #[derive(Clone, Copy, PartialEq)]
-enum Face {
+pub(super) enum Face {
     /// What pressing does (Change shortcut), or that it just saved; the
     /// shortcut's keys sit in their tray beside the recorder.
     Shortcut {
@@ -1246,7 +946,7 @@ enum Face {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Prompt {
+pub(super) enum Prompt {
     Press,
     /// Why the last chord was rejected.
     Rejected(&'static str),
@@ -1263,20 +963,49 @@ const RECORDER_CAP_INSET: f32 = 3.0;
 const HELD_FADE: f32 = 8.0;
 const HELD_SHADOW_ROOM: f32 = (RECORDER_HEIGHT - KeySize::Small.height()) / 2.0;
 
-/// The shortcut's recorder: a button that keeps the width of its widest
-/// face, so nothing beside it moves while it records, and swaps faces
-/// inside its own rounded clip.
-pub(super) fn hotkey_control(ui: &Ui, p: Paint, target: ShortcutTarget) -> El {
-    let key = match target {
+/// The recorders' keys for Labs › More dictation shortcuts' rows (macOS):
+/// one static key per row, in the rows' order.
+#[cfg(target_os = "macos")]
+const EXTRA_HOTKEY_KEYS: [&str; crate::app_settings::MAX_EXTRA_DICTATION_SHORTCUTS] = [
+    "extra-dictation-hotkey-1",
+    "extra-dictation-hotkey-2",
+    "extra-dictation-hotkey-3",
+    "extra-dictation-hotkey-4",
+];
+
+/// The recorder's key for `target`.
+pub(super) fn hotkey_key(target: ShortcutTarget) -> &'static str {
+    match target {
         ShortcutTarget::Dictation => "dictation-hotkey",
         ShortcutTarget::PasteLast => "paste-last-hotkey",
-        ShortcutTarget::VoiceAction => "voice-action-hotkey",
+        ShortcutTarget::RawDictation => "raw-dictation-hotkey",
+        #[cfg(target_os = "linux")]
+        ShortcutTarget::TypedText => "typed-text-hotkey",
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        ShortcutTarget::TerminalPaste => "terminal-paste-hotkey",
+        ShortcutTarget::Cancel => "cancel-hotkey",
         #[cfg(hex_capture)]
         ShortcutTarget::Capture => "capture-hotkey",
-        #[cfg(hex_capture)]
-        ShortcutTarget::CaptureList => "capture-list-hotkey",
-    };
-    let face = match ui.capture {
+        #[cfg(all(hex_capture, target_os = "macos"))]
+        ShortcutTarget::CaptureReplay => "capture-replay-hotkey",
+        ShortcutTarget::SecondDictation => "second-dictation-hotkey",
+        ShortcutTarget::ModelSwitch => "model-switch-hotkey",
+        // Settings keeps at most four rows, so every one has its own key.
+        #[cfg(target_os = "macos")]
+        ShortcutTarget::ExtraDictation(index) => EXTRA_HOTKEY_KEYS
+            .get(index)
+            .copied()
+            .unwrap_or("extra-dictation-hotkey"),
+        #[cfg(target_os = "macos")]
+        ShortcutTarget::Screenshot => "screenshot-hotkey",
+        #[cfg(target_os = "macos")]
+        ShortcutTarget::ScreenshotRecord => "screenshot-record-hotkey",
+    }
+}
+
+/// What `target`'s recorder shows now.
+pub(super) fn face(ui: &Ui, target: ShortcutTarget) -> Face {
+    match ui.capture {
         Capture::Listening {
             target: active,
             message,
@@ -1291,59 +1020,7 @@ pub(super) fn hotkey_control(ui: &Ui, p: Paint, target: ShortcutTarget) -> El {
         }
         Capture::Saved { target: active, .. } if active == target => Face::Shortcut { saved: true },
         _ => Face::Shortcut { saved: false },
-    };
-    // The widths it reserves: every face but held modifiers, which clip.
-    let mut sizes = vec![
-        Face::Shortcut { saved: false },
-        Face::Shortcut { saved: true },
-        Face::Listening(Prompt::Press),
-        Face::Listening(Prompt::Saving),
-    ];
-    sizes.extend(
-        ["Unsupported key", "Add a modifier", "Already in use"]
-            .map(|message| Face::Listening(Prompt::Rejected(tr(message)))),
-    );
-    if matches!(face, Face::Listening(Prompt::Rejected(_))) && !sizes.contains(&face) {
-        sizes.push(face);
     }
-    let c = &p.k.c;
-    let listening =
-        matches!(ui.capture, Capture::Listening { target: active, .. } if active == target);
-    let mut frame = row()
-        .key(key)
-        .role("button")
-        .label(face_label(face))
-        .h(RECORDER_HEIGHT)
-        .radius(p.k.radius.md)
-        .fill(c.bg_button_neutral)
-        // While listening, keys reach the recorder rather than pressing it again.
-        .focusable(!listening)
-        .focus_ring(2.0, 2.5, c.border_focus)
-        .on_press(move |ui: &mut Ui| begin_capture(ui, target));
-    for shadow in &p.k.elevation.button_neutral {
-        frame = frame.box_shadow(*shadow);
-    }
-    if face == (Face::Shortcut { saved: false }) {
-        frame = frame.hover(c.hover).press(c.pressed);
-    }
-    frame.child(
-        col()
-            .key("faces")
-            .equal_columns(1)
-            .clip_rounded(p.k.radius.md)
-            .children(sizes.into_iter().enumerate().map(|(index, size)| {
-                recorder_face(p, size, false)
-                    .key(format!("size{index}"))
-                    .role("none")
-                    .grid_cell(0)
-                    .opacity(0.0)
-            }))
-            .child(
-                recorder_face(p, face, true)
-                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                    .transition(roll()),
-            ),
-    )
 }
 
 /// In from below, out through the top, both inside the recorder's clip.
@@ -1351,7 +1028,7 @@ fn roll() -> Transition {
     Transition::push(Edge::Bottom)
 }
 
-fn face_label(face: Face) -> &'static str {
+pub(super) fn face_label(face: Face) -> &'static str {
     match face {
         Face::Shortcut { saved: false } => tr("Change shortcut"),
         Face::Shortcut { saved: true } => tr("Saved"),
@@ -1363,7 +1040,7 @@ fn face_label(face: Face) -> &'static str {
 
 /// One face of the recorder at its full height. Only the shown face
 /// (`live`) pulses.
-fn recorder_face(p: Paint, face: Face, live: bool) -> El {
+pub(super) fn recorder_face(p: Paint, face: Face, live: bool) -> El {
     let label_style = p.k.ty.ui_medium.lh(16.0);
     let label = |key: &str, copy: &str, color| text(copy).key(key).font(label_style).color(color);
     let face_row = |key: &str| row().key(key).h(RECORDER_HEIGHT).gap(8.0).center_y();
@@ -1397,10 +1074,10 @@ fn recorder_face(p: Paint, face: Face, live: bool) -> El {
                     Prompt::Press => label("prompt", tr("Press shortcut"), p.text()),
                     Prompt::Rejected(message) => label("rejected", message, p.danger()),
                     Prompt::Held(held) => {
-                        let held = HotkeyBinding {
-                            modifiers: held.without_side_constraints(),
+                        let held = held_caps(&HotkeyBinding {
+                            modifiers: held,
                             key: None,
-                        };
+                        });
                         // Held keys stand on the recorder, down. Too many
                         // to fit fade out at the right, so Esc stays.
                         row()
@@ -1412,7 +1089,7 @@ fn recorder_face(p: Paint, face: Face, live: bool) -> El {
                             .pr(HELD_FADE)
                             .clip_fade(0.0, 0.0, HELD_FADE, 0.0)
                             .child(row().key("keys").gap(KEY_GAP).children(
-                                held.keycaps().iter().enumerate().map(|(index, cap)| {
+                                held.iter().enumerate().map(|(index, cap)| {
                                     keycap(p, index, cap, KeySize::Small, true)
                                 }),
                             ))
@@ -1444,6 +1121,17 @@ const ESCAPE_KEYCAP: &str = if cfg!(target_os = "macos") {
     "Esc"
 };
 
+/// The keys held while recording, each with its side, so an extra key or
+/// the second Option shows before it is recorded: compact on the Mac
+/// (L⌥ R⌥), named elsewhere.
+fn held_caps(held: &HotkeyBinding) -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        held.keycaps()
+    } else {
+        shortcut_caps(held, false)
+    }
+}
+
 /// A shortcut's keycaps, naming the side a modifier must be pressed on
 /// unless a side picker beside them already shows it.
 pub(super) fn shortcut_caps(binding: &HotkeyBinding, side_picker: bool) -> Vec<String> {
@@ -1458,510 +1146,266 @@ pub(super) fn shortcut_caps(binding: &HotkeyBinding, side_picker: bool) -> Vec<S
         .collect()
 }
 
-/// "Also pause the browser", under Pause media on macOS. Hex hears the
-/// browser through System Audio Recording, so turning it on asks for that
-/// here: never while you dictate.
-fn pause_browser_rows(ui: &Ui, p: Paint) -> Vec<El> {
-    let on = ui.settings.pause_browser_media;
-    let mut rows = vec![toggle_row(
-        p,
-        "pause-browser",
-        tr("Also pause the browser"),
-        tr("YouTube and other tabs, resumed only if Hex paused them"),
-        on,
-        |ui: &mut Ui| {
-            let on = !ui.settings.pause_browser_media;
-            ui.update(|settings| settings.pause_browser_media = on);
-            if on && !ui.platform.system_audio {
-                ui.ask(PlatformRequest::SystemAudio);
-            }
-        },
-    )];
-    if on {
-        let permitted = ui.platform.system_audio;
-        rows.push(setting_row(
-            p,
-            "pause-browser-audio",
-            tr("Screen & System Audio Recording"),
-            Some(tr("Lets Hex hear whether a tab is playing")),
-            permission_control(
-                p,
-                "pause-browser-allow",
-                if permitted {
-                    PermissionControl::Allowed
-                } else if ui.platform.asked(PermissionKind::SystemAudio) {
-                    PermissionControl::Waiting
-                } else {
-                    PermissionControl::Allow
-                },
-                ButtonKind::Secondary,
-                |ui: &mut Ui| ui.ask(PlatformRequest::SystemAudio),
-            ),
-        ));
-    }
-    rows
-}
-
-/// Where dictation goes and what happens around it.
-fn output_section(ui: &Ui, p: Paint) -> El {
-    let settings = &ui.settings;
-    let mut rows = Vec::new();
-    if ui.records_shortcuts() {
-        rows.push(shortcut_row(ui, p, ShortcutTarget::PasteLast));
-        rows.extend(refused_note(ui, p, ShortcutTarget::PasteLast));
-    }
-    let behaviors: Vec<_> = RecordingAudioBehavior::ALL
-        .into_iter()
-        .filter(|behavior| *behavior != RecordingAudioBehavior::Duck || ui.platform.caps.duck_audio)
-        .collect();
-    let audio_labels: Vec<&str> = behaviors
-        .iter()
-        .map(|behavior| tr(behavior.label()))
-        .collect();
-    let audio_index = behaviors
-        .iter()
-        .position(|behavior| *behavior == settings.recording_audio_behavior)
-        .unwrap_or(2);
-    rows.push(setting_row(
-        p,
-        "while-dictating",
-        tr("While dictating"),
-        None,
-        segmented(
-            p,
-            "while-dictating-control",
-            &audio_labels,
-            audio_index,
-            move |ui, index| {
-                let behavior = behaviors[index];
-                if ui.settings.recording_audio_behavior != behavior {
-                    ui.update(|settings| settings.recording_audio_behavior = behavior);
-                }
-            },
-        ),
-    ));
-    if ui.platform.caps.duck_audio
-        && settings.recording_audio_behavior == RecordingAudioBehavior::Duck
-    {
-        rows.push(setting_row(
-            p,
-            "recording-duck-volume",
-            tr("Lower to"),
-            Some(tr("Percent of the current output volume")),
-            slider(
-                p,
-                "recording-duck-slider",
-                tr("Volume while recording"),
-                ui.duck_volume_drag
-                    .unwrap_or(settings.recording_duck_volume),
-                format!(
-                    "{:.0}%",
-                    ui.duck_volume_drag
-                        .unwrap_or(settings.recording_duck_volume)
-                        * 100.0
-                ),
-                200.0,
-                |ui, value, done| {
-                    let value = (value * 100.0).round() / 100.0;
-                    ui.duck_volume_drag = if done { None } else { Some(value) };
-                    if done {
-                        ui.update(|settings| settings.recording_duck_volume = value);
-                    }
-                },
-            ),
-        ));
-    }
-    if ui.platform.caps.os == super::platform::Os::Macos
-        && settings.recording_audio_behavior == RecordingAudioBehavior::PauseMedia
-    {
-        rows.extend(pause_browser_rows(ui, p));
-    }
-    let indicator_index = match settings.indicator_position {
-        IndicatorPosition::Top => 0,
-        IndicatorPosition::Bottom => 1,
-        IndicatorPosition::Hidden => 2,
-    };
-    rows.push(setting_row(
-        p,
-        "indicator",
-        tr("Dictation HUD"),
-        None,
-        segmented(
-            p,
-            "indicator-control",
-            &[tr("Top"), tr("Bottom"), tr("Off")],
-            indicator_index,
-            |ui, index| {
-                let position = [
-                    IndicatorPosition::Top,
-                    IndicatorPosition::Bottom,
-                    IndicatorPosition::Hidden,
-                ][index];
-                if ui.settings.indicator_position != position {
-                    ui.update(|settings| settings.indicator_position = position);
-                }
-            },
-        ),
-    ));
-    if ui.platform.caps.terminal_paste {
-        rows.push(toggle_row(
-            p,
-            "terminal-paste",
-            tr("Terminal paste"),
-            tr("Paste with Ctrl+Shift+V so terminals accept it"),
-            settings.paste_with_shift,
-            |ui: &mut Ui| {
-                let enabled = !ui.settings.paste_with_shift;
-                ui.update(|settings| settings.paste_with_shift = enabled);
-            },
-        ));
-    }
-    section(p, "output", tr("Output"), rows)
-}
-
-/// An advanced setting is off its default, so Advanced stays open to show
-/// it: the microphone released while idle, Double-tap only where its row
-/// shows, or a chosen update channel.
-fn advanced_in_use(settings: &AppSettings) -> bool {
-    settings.release_microphone_while_idle
-        || (double_tap_only_applies(settings) && settings.double_tap_only)
-        || settings.updates.channel.is_some()
-        || settings.share_dictation_shortcut
-}
-
-fn double_tap_only_applies(settings: &AppSettings) -> bool {
-    settings.shortcut_mode == ShortcutMode::Hold
-        && settings.double_tap_lock
-        && settings.dictation_hotkey.key.is_some()
-}
-
-/// The Dictation header's disclosure for the options most people never
-/// change, which show at the end of the card. It starts open while one is in
-/// use, and always closes when pressed. (A row above them at the card's end would Tab straight into them,
-/// but costs the 37 px that keeps General from scrolling at 760.)
-fn advanced_toggle(ui: &Ui, p: Paint, pinned: bool) -> El {
-    let c = &p.k.c;
-    let open = ui.advanced.unwrap_or(pinned);
-    let toggle = row()
-        .key("advanced-toggle")
-        .label(tr("Advanced"))
-        .h(18.0)
-        .px(6.0)
-        .gap(2.0)
-        .center_y()
-        .radius(p.k.radius.md)
-        .child(
-            text(tr("Advanced"))
-                .key("title")
-                .font(p.k.ty.ui.lh(16.0))
-                .color(c.text_muted),
+/// Stable or Dev shows only while this install updates itself: test,
+/// source, managed, and package-manager installs never check a channel.
+pub(super) fn updates_itself(ui: &Ui) -> bool {
+    ui.view.as_ref().is_some_and(|view| {
+        matches!(
+            view.update_status,
+            DesktopUpdateStatus::Checking
+                | DesktopUpdateStatus::Current
+                | DesktopUpdateStatus::Failed
+                | DesktopUpdateStatus::Downloading
+                | DesktopUpdateStatus::Available
+                | DesktopUpdateStatus::ReadyToRestart
+                | DesktopUpdateStatus::SwitchAvailable { .. }
         )
-        .child(
-            rune::icon(
-                if open {
-                    p.k.glyph.triangle_down
-                } else {
-                    p.k.glyph.triangle_right
-                },
-                14.0,
-            )
-            .key("arrow")
-            .color(c.icon_weaker),
-        );
-    toggle
-        .role("button")
-        .hover(c.hover)
-        .press(c.pressed)
-        .focusable(true)
-        .focus_ring(2.0, 0.0, c.border_focus)
-        .on_press(move |ui: &mut Ui| {
-            ui.advanced = Some(!open);
-            if open {
-                ui.confirm_release = false;
-            }
-        })
+    })
 }
 
-/// Advanced dictation rows, shown at the end of the Dictation card: the
-/// microphone's idle release and Double-tap only.
-fn advanced_rows(ui: &Ui, p: Paint) -> Vec<CardRow> {
-    let settings = &ui.settings;
-    let mut rows: Vec<CardRow> = vec![
-        setting_row(
-            p,
-            "microphone-mode",
-            tr("Microphone mode"),
-            Some(if settings.release_microphone_while_idle {
-                tr("Opens only while holding the shortcut. Disables pre-roll and commands.")
+/// Issue 767: the window takes Menu alone only with Labs › Special keys
+/// alone on.
+#[cfg(all(test, target_os = "linux"))]
+mod special_keys_tests {
+    use super::*;
+
+    #[test]
+    fn menu_alone_needs_its_labs_toggle() {
+        let menu = HotkeyBinding {
+            modifiers: HotkeyModifiers::default(),
+            key: Some(HotkeyKey::named("menu")),
+        };
+        let mut settings = AppSettings::default();
+        assert_eq!(
+            validate(&settings, ShortcutTarget::Dictation, &menu),
+            Err(tr("Add a modifier"))
+        );
+        settings.labs.standalone_special_keys = true;
+        assert_eq!(
+            validate(&settings, ShortcutTarget::Dictation, &menu),
+            Ok(())
+        );
+    }
+
+    /// Issue 1187: the recorder takes Scroll Lock, Pause, and Menu alone.
+    #[test]
+    fn recorder_takes_special_keys_alone() {
+        let mut settings = AppSettings::default();
+        settings.labs.standalone_special_keys = true;
+        for (key, name) in [
+            (Key::ScrollLock, "scroll lock"),
+            (Key::Pause, "pause"),
+            (Key::ContextMenu, "menu"),
+        ] {
+            let binding = recorded_binding(&KeyEvent {
+                key,
+                mods: Default::default(),
+            })
+            .unwrap();
+            assert_eq!(binding.key.as_ref().unwrap().name(), name);
+            assert_eq!(
+                validate(&settings, ShortcutTarget::Dictation, &binding),
+                Ok(())
+            );
+        }
+    }
+}
+
+/// Issue 1050: the ISO section key alone needs Labs › § key alone on
+/// Linux and macOS; with a modifier it records as before. Linux's recorder
+/// checks the lab itself; macOS's recorder records the chord and `validate`
+/// refuses it here, before saving.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod section_key_tests {
+    use super::*;
+    use crate::app_settings::ISO_SECTION_KEY_CODE;
+
+    #[test]
+    fn section_alone_needs_its_labs_toggle() {
+        let section = HotkeyBinding {
+            modifiers: HotkeyModifiers::default(),
+            key: Some(HotkeyKey::named("§")),
+        };
+        let with_control = HotkeyBinding {
+            modifiers: HotkeyModifiers::control_option(),
+            key: Some(HotkeyKey::named("§")),
+        };
+        let mut settings = AppSettings::default();
+        assert_eq!(
+            validate(&settings, ShortcutTarget::Dictation, &section),
+            Err(tr("Add a modifier"))
+        );
+        assert_eq!(
+            validate(&settings, ShortcutTarget::Dictation, &with_control),
+            Ok(())
+        );
+        settings.labs.section_key_alone = true;
+        assert_eq!(
+            validate(&settings, ShortcutTarget::Dictation, &section),
+            Ok(())
+        );
+        assert_eq!(section.keycaps(), ["§"]);
+    }
+
+    /// macOS labels the section key by what it types on a dead-key layout,
+    /// `{code: 10, label: "^"}`; validation still knows it is the section
+    /// key.
+    #[test]
+    fn a_dead_key_section_binding_needs_its_labs_toggle_on_macos() {
+        if !cfg!(target_os = "macos") {
+            return;
+        }
+        let dead_key = HotkeyBinding {
+            modifiers: HotkeyModifiers::default(),
+            key: Some(HotkeyKey {
+                code: ISO_SECTION_KEY_CODE,
+                label: "^".into(),
+            }),
+        };
+        assert!(dead_key.is_lone_section_key());
+        let mut settings = AppSettings::default();
+        assert_eq!(
+            validate(&settings, ShortcutTarget::Dictation, &dead_key),
+            Err(tr("Add a modifier"))
+        );
+        settings.labs.section_key_alone = true;
+        assert_eq!(
+            validate(&settings, ShortcutTarget::Dictation, &dead_key),
+            Ok(())
+        );
+    }
+}
+
+/// Issue 181: any shortcut on the microphone (dictation) key needs Labs ›
+/// Microphone key alone on macOS, with or without a modifier. macOS's
+/// recorder records the chord and `validate` refuses it here, before saving,
+/// with the same "Unsupported key" the key gave before. Dictation, Cancel,
+/// and Screenshots all go through this check.
+#[cfg(all(test, target_os = "macos"))]
+#[path = "settings_microphone_key_tests.rs"]
+mod microphone_key_tests;
+
+/// Plain ⌫ while recording turns an optional shortcut off; a required one
+/// ignores it, and ⌫ with a modifier records like any key.
+#[cfg(test)]
+mod erase_tests {
+    use super::*;
+    use crate::app_settings::ModifierSide;
+
+    fn erase(modifiers: HotkeyModifiers) -> HotkeyBinding {
+        let key = if cfg!(target_os = "macos") {
+            HotkeyKey {
+                code: 51,
+                label: "Delete".into(),
+            }
+        } else {
+            HotkeyKey::named("backspace")
+        };
+        HotkeyBinding {
+            modifiers,
+            key: Some(key),
+        }
+    }
+
+    fn recording(target: ShortcutTarget) -> Ui {
+        let mut ui = super::super::scenes::mac_fixture();
+        ui.settings.paste_last_hotkey = Some(HotkeyBinding::paste_last_default());
+        begin_capture(&mut ui, target);
+        ui
+    }
+
+    #[test]
+    fn plain_erase_turns_an_optional_shortcut_off() {
+        let mut ui = recording(ShortcutTarget::PasteLast);
+        record(
+            &mut ui,
+            ShortcutTarget::PasteLast,
+            Ok(erase(HotkeyModifiers::default())),
+        );
+        assert_eq!(ui.settings.paste_last_hotkey, None);
+        assert!(matches!(ui.capture, Capture::Saved { .. }));
+    }
+
+    #[test]
+    fn a_required_shortcut_ignores_plain_erase() {
+        let mut ui = recording(ShortcutTarget::Dictation);
+        let dictation = ui.settings.dictation_hotkey.clone();
+        record(
+            &mut ui,
+            ShortcutTarget::Dictation,
+            Ok(erase(HotkeyModifiers::default())),
+        );
+        assert_eq!(ui.settings.dictation_hotkey, dictation);
+        assert!(matches!(
+            ui.capture,
+            Capture::Listening {
+                message: Some(_),
+                ..
+            }
+        ));
+        assert!(!can_turn_off(ShortcutTarget::Dictation));
+        assert!(!can_turn_off(ShortcutTarget::Cancel));
+    }
+
+    #[test]
+    fn erase_with_a_modifier_records() {
+        let mut ui = recording(ShortcutTarget::PasteLast);
+        let chord = erase(HotkeyModifiers {
+            control: Some(ModifierSide::Either),
+            ..HotkeyModifiers::default()
+        });
+        assert!(!chord.is_bare_erase());
+        record(&mut ui, ShortcutTarget::PasteLast, Ok(chord.clone()));
+        assert_eq!(ui.settings.paste_last_hotkey, Some(chord));
+    }
+}
+
+#[cfg(test)]
+mod gnome_keys_tests {
+    use super::grants::gnome_keeps;
+
+    #[test]
+    fn gnome_keeps_its_window_menu_key_however_it_is_written() {
+        assert!(gnome_keeps("Alt+Space"));
+        assert!(gnome_keeps("alt+space"));
+        assert!(gnome_keeps("Ctrl+Alt+Delete"));
+        assert!(gnome_keeps("Shift+Alt+Tab"));
+        assert!(!gnome_keeps("Ctrl+Alt+Space"));
+        assert!(!gnome_keeps("F9"));
+        assert!(!gnome_keeps("Super+D"));
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_special_keys_tests {
+    use super::*;
+
+    #[test]
+    fn recorder_accepts_caps_lock_without_the_special_keys_lab() {
+        let mut settings = AppSettings::default();
+        assert!(!settings.labs.standalone_special_keys);
+        for name in ["capslock", "insert", "home", "end", "pageup", "pagedown"] {
+            let binding = HotkeyBinding {
+                modifiers: Default::default(),
+                key: Some(HotkeyKey::named(name)),
+            };
+            let expected = if name == "capslock" {
+                Ok(())
             } else {
-                tr("Keeps the microphone open for instant start and pre-roll")
-            }),
-            segmented(
-                p,
-                "microphone-mode-control",
-                &[tr("Keep ready (fast)"), tr("Release when idle")],
-                usize::from(settings.release_microphone_while_idle),
-                |ui, index| {
-                    ui.advanced = Some(true);
-                    let release = index == 1;
-                    if release && !ui.settings.release_microphone_while_idle {
-                        ui.confirm_release = true;
-                        return;
-                    }
-                    ui.confirm_release = false;
-                    if ui.settings.release_microphone_while_idle != release {
-                        let mut candidate = ui.drafted();
-                        match candidate.set_release_microphone_while_idle(release) {
-                            Ok(()) => {
-                                ui.commit(candidate);
-                            }
-                            Err(error) => ui.error = Some(format!("{error:#}")),
-                        }
-                    }
-                },
-            ),
-        )
-        .into(),
-        folding(
-            "release-confirmation-fold",
-            ui.confirm_release.then(|| release_confirmation(ui, p)),
-        ),
-        folding(
-            "double-tap-only-fold",
-            double_tap_only_applies(settings).then(|| {
-                toggle_row(
-                    p,
-                    "double-tap-only",
-                    tr("Double-tap only"),
-                    tr("Wait for two complete shortcut taps before recording"),
-                    settings.double_tap_only,
-                    |ui: &mut Ui| {
-                        ui.advanced = Some(true);
-                        let enabled = !ui.settings.double_tap_only;
-                        ui.update(|settings| settings.double_tap_only = enabled);
-                    },
-                )
-            }),
-        ),
-    ];
-    if ui.platform.caps.share_shortcut {
-        rows.push(
-            toggle_row(
-                p,
-                "share-dictation-shortcut",
-                tr("Share dictation shortcut with other apps"),
-                tr("Lets apps such as Discord detect the same key"),
-                settings.share_dictation_shortcut,
-                |ui: &mut Ui| {
-                    ui.advanced = Some(true);
-                    let enabled = !ui.settings.share_dictation_shortcut;
-                    ui.update(|settings| settings.share_dictation_shortcut = enabled);
-                },
-            )
-            .into(),
-        );
+                Err(tr("Add a modifier"))
+            };
+            assert_eq!(
+                validate(&settings, ShortcutTarget::Dictation, &binding),
+                expected,
+                "{name}"
+            );
+            settings.labs.standalone_special_keys = true;
+            assert_eq!(
+                validate(&settings, ShortcutTarget::Dictation, &binding),
+                Ok(()),
+                "{name}"
+            );
+            settings.labs.standalone_special_keys = false;
+        }
     }
-    rows.extend(update_channel_row(ui, p).map(CardRow::from));
-    rows
-}
-
-fn release_confirmation(ui: &Ui, p: Paint) -> El {
-    let description = if ui.settings.commands_enabled {
-        tr("Opens the microphone on shortcut press without pre-roll and turns Commands off.")
-    } else {
-        tr("Opens the microphone on shortcut press without pre-roll. Commands remain off.")
-    };
-    setting_row(
-        p,
-        "confirm-release",
-        tr("Release the microphone when idle?"),
-        Some(description),
-        row()
-            .key("actions")
-            .gap(8.0)
-            .child(button(
-                p,
-                "cancel-release",
-                tr("Cancel"),
-                ButtonKind::Secondary,
-                |ui: &mut Ui, _| {
-                    ui.confirm_release = false;
-                },
-            ))
-            .child(
-                button(
-                    p,
-                    "confirm-release",
-                    tr("Release microphone"),
-                    ButtonKind::Primary,
-                    |ui: &mut Ui, _| {
-                        if ui.update(AppSettings::disable_commands_and_release_microphone) {
-                            ui.confirm_release = false;
-                        }
-                    },
-                )
-                .default_button(),
-            ),
-    )
-    .fill(p.k.c.hover)
-}
-
-fn application_section(ui: &Ui, p: Paint, layer: &mut Vec<El>) -> El {
-    let settings = &ui.settings;
-    let mut rows = super::platform_settings::launch_at_login_rows(ui, p);
-    if ui.platform.caps.listener_control {
-        rows.push(toggle_row(
-            p,
-            "enable-on-launch",
-            tr("Enable on launch"),
-            tr("Start listening when Hex opens"),
-            settings.enable_on_launch,
-            |ui: &mut Ui| {
-                let enabled = !ui.settings.enable_on_launch;
-                ui.update(|settings| settings.enable_on_launch = enabled);
-            },
-        ));
-    }
-    rows.extend(super::platform_settings::dock_icon_row(ui, p));
-    let volume_labels: Vec<&str> = SOUND_VOLUME_STEPS
-        .iter()
-        .map(|(label, _)| tr(label))
-        .collect();
-    rows.push(setting_row(
-        p,
-        "sound-volume",
-        tr("Sound volume"),
-        None,
-        segmented(
-            p,
-            "sound-volume-control",
-            &volume_labels,
-            sound_volume_index(settings),
-            |ui, index| {
-                let volume = SOUND_VOLUME_STEPS[index].1;
-                let saved = ui.update(|settings| {
-                    settings.sound_effects = volume > 0.0;
-                    if volume > 0.0 {
-                        settings.sound_effect_volume = volume;
-                    }
-                });
-                if saved && volume > 0.0 && ui.live() {
-                    crate::feedback::play(crate::feedback::Tone::DictationStart);
-                }
-            },
-        ),
-    ));
-    rows.push(setting_row(
-        p,
-        "sound-theme",
-        tr("Sounds"),
-        None,
-        segmented(
-            p,
-            "sound-theme-control",
-            &SOUND_THEMES.map(|(label, _)| tr(label)),
-            SOUND_THEMES
-                .iter()
-                .position(|(_, theme)| *theme == settings.sound_theme)
-                .unwrap_or(0),
-            |ui, index| {
-                let theme = SOUND_THEMES[index].1;
-                let saved = ui.update(|settings| settings.sound_theme = theme);
-                if saved && ui.settings.sound_effects && ui.live() {
-                    crate::feedback::play(crate::feedback::Tone::DictationStart);
-                }
-            },
-        ),
-    ));
-    let language = tr(crate::desktop_i18n::choice_name(
-        settings.ui_language.as_deref(),
-    ));
-    let languages = crate::desktop_i18n::LANGUAGE_CHOICES
-        .iter()
-        .map(|(code, name)| {
-            let code = code.map(str::to_string);
-            let selected = settings.ui_language == code;
-            Choice {
-                label: tr(name).to_string(),
-                detail: None,
-                selected,
-                choose: Box::new(move |ui: &mut Ui| {
-                    ui.open = None;
-                    let code = code.clone();
-                    if ui.update(|settings| settings.ui_language = code.clone()) {
-                        crate::desktop_i18n::apply(code.as_deref());
-                    }
-                }),
-            }
-        })
-        .collect();
-    rows.push(setting_row(
-        p,
-        "interface-language",
-        tr("Interface language"),
-        None,
-        select(
-            p,
-            "interface-language-control",
-            language,
-            ui.open == Some(Menu::Language),
-            languages,
-            |ui: &mut Ui| toggle_menu(ui, Menu::Language),
-            layer,
-        ),
-    ));
-    section(p, "application", tr("Application"), rows)
-}
-
-/// Stable or Dev, only while this install updates itself: test, source,
-/// managed, and package-manager installs never check a channel.
-fn update_channel_row(ui: &Ui, p: Paint) -> Option<El> {
-    let updates = matches!(
-        ui.view.as_ref()?.update_status,
-        DesktopUpdateStatus::Checking
-            | DesktopUpdateStatus::Current
-            | DesktopUpdateStatus::Failed
-            | DesktopUpdateStatus::Downloading
-            | DesktopUpdateStatus::Available
-            | DesktopUpdateStatus::ReadyToRestart
-            | DesktopUpdateStatus::SwitchAvailable { .. }
-    );
-    if !updates {
-        return None;
-    }
-    let shown = ui
-        .settings
-        .updates
-        .channel
-        .unwrap_or_else(crate::updater::build_channel);
-    let labels: Vec<&str> = UpdateChannel::ALL
-        .iter()
-        .map(|channel| tr(channel.label()))
-        .collect();
-    Some(setting_row(
-        p,
-        "update-channel",
-        tr("Update channel"),
-        None,
-        segmented(
-            p,
-            "update-channel-control",
-            &labels,
-            UpdateChannel::ALL
-                .iter()
-                .position(|item| *item == shown)
-                .unwrap_or(0),
-            move |ui, index| {
-                // Choosing the channel already in effect saves nothing, so an
-                // unset channel keeps following the build.
-                let channel = UpdateChannel::ALL[index];
-                ui.advanced = Some(true);
-                if channel != shown
-                    && ui.update(|settings| settings.updates.channel = Some(channel))
-                {
-                    ui.send(Request::Desktop(DesktopAction::CheckForUpdates));
-                }
-            },
-        ),
-    ))
 }

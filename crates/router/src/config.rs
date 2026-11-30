@@ -45,6 +45,9 @@ pub struct RouterConfig {
     /// Bundle ID (or a prefix of one) → folder or `ses_` ID (`routing.apps`). General-purpose
     /// apps are ignored whatever this says.
     pub apps: BTreeMap<String, String>,
+    /// Folder → folder or `ses_` ID (`routing.terminals`): where captures of a terminal working
+    /// in that folder (or below it) go. The home folder and `/` are ignored.
+    pub terminals: BTreeMap<String, String>,
     /// URL prefix → the folder a file server serves (`routing.servers`).
     pub servers: BTreeMap<String, String>,
     /// Spoken name → the title or folder it means (`routing.aliases`).
@@ -66,7 +69,7 @@ pub struct RouterConfig {
     /// The SSH host whose OpenCode server holds the sessions, when it isn't this Mac
     /// (`agentHost`).
     pub agent_host: Option<String>,
-    /// The `opencode2` command on the agent host (`agentOpencode`, default `opencode2`).
+    /// The `opencode` command on the agent host (`agentOpencode`, default `opencode`).
     pub agent_opencode: Option<String>,
     /// Whether a capture of a dev site goes straight to its session (top-level `autoSend`,
     /// default on).
@@ -80,6 +83,7 @@ impl Default for RouterConfig {
             undo_window_sec: None,
             sites: BTreeMap::new(),
             apps: BTreeMap::new(),
+            terminals: BTreeMap::new(),
             servers: BTreeMap::new(),
             aliases: BTreeMap::new(),
             refused_rules: Vec::new(),
@@ -108,6 +112,19 @@ impl RouterConfig {
         apps
     }
 
+    /// `terminals`, `~` expanded in keys and targets, without the home folder or `/`.
+    pub fn terminal_rules(&self) -> Vec<(String, PathBuf)> {
+        let home = crate::user_dirs::home_dir().unwrap_or_default();
+        let mut terminals = expand(&self.terminals);
+        for (folder, _) in &mut terminals {
+            if let Some(rest) = folder.strip_prefix("~/") {
+                *folder = home.join(rest).display().to_string();
+            }
+        }
+        terminals.retain(|(folder, _)| policy::is_terminal_folder(Path::new(folder)));
+        terminals
+    }
+
     /// `servers`, `~` expanded.
     pub fn server_folders(&self) -> Vec<(String, PathBuf)> {
         expand(&self.servers)
@@ -125,12 +142,12 @@ impl RouterConfig {
         self.agent_host.as_deref().filter(|h| safe_word(h))
     }
 
-    /// The `opencode2` command on the agent host.
+    /// The `opencode` command on the agent host.
     pub fn agent_opencode(&self) -> &str {
         self.agent_opencode
             .as_deref()
             .filter(|c| safe_word(c))
-            .unwrap_or("opencode2")
+            .unwrap_or("opencode")
     }
 
     /// Whether Jev is asked: both experiments on.
@@ -138,7 +155,13 @@ impl RouterConfig {
         self.smart_routing && self.jev_routing
     }
 
-    /// `rule add`: this config with `key` → `target` in `sites` or `apps` (a folder, `~` kept, or
+    /// Whether `Auto-send with Jev` is on: Jev enabled, and its confident picks may send on
+    /// their own. The hosted lookup runs only while it is on.
+    pub fn jev_auto_send(&self) -> bool {
+        self.auto_send == AutoSend::Confident && self.jev_enabled()
+    }
+
+    /// `rule add`: this config with `key` → `target` in `sites`, `apps` or `terminals` (a folder, `~` kept, or
     /// a `ses_` ID; a relative folder is made absolute against the working directory). A
     /// refusal of `key` is lifted. The host saves it.
     pub fn with_rule(&self, kind: RuleKind, key: &str, target: &str) -> Result<Self> {
@@ -147,6 +170,7 @@ impl RouterConfig {
         match kind {
             RuleKind::Site => next.sites.insert(key.clone(), target),
             RuleKind::App => next.apps.insert(key.clone(), target),
+            RuleKind::Terminal => next.terminals.insert(key.clone(), target),
         };
         next.refused_rules.retain(|k| *k != key);
         Ok(next)
@@ -176,7 +200,7 @@ pub fn safe_word(text: &str) -> bool {
 }
 
 fn expand(map: &BTreeMap<String, String>) -> Vec<(String, PathBuf)> {
-    let home = dirs::home_dir().unwrap_or_default();
+    let home = crate::user_dirs::home_dir().unwrap_or_default();
     map.iter()
         .map(|(id, path)| {
             let path = match path.strip_prefix("~/") {
@@ -334,6 +358,7 @@ fn read_routing(
                     !general
                 });
             }
+            "terminals" => config.terminals = map_of(key, value, warnings),
             "servers" => config.servers = map_of(key, value, warnings),
             "aliases" => config.aliases = map_of(key, value, warnings),
             "autoSend" => match value.as_str().and_then(AutoSend::parse) {
@@ -396,24 +421,27 @@ pub struct RouterDirs {
     pub outbox: Option<PathBuf>,
     /// Sends that can be undone (`<delivery_id>.json`, 0600, kept 7 days).
     pub deliveries: Option<PathBuf>,
+    /// Private retry receipts for Hex annotation packages (`<hash>.json`, 0600).
+    pub retries: Option<PathBuf>,
     /// Picks counted toward a rule offer (a file, 0600).
     pub learned: Option<PathBuf>,
     /// The decision and correction log (JSON lines, 0600).
     pub log: Option<PathBuf>,
-    /// Kit's eval items (`*.jsonl`), read by `eval`.
+    /// Eval items (`*.jsonl`), read by `eval`.
     pub eval: Option<PathBuf>,
-    /// Captures (`*.scrawl` bundles): bundle IDs resolve here, and `eval` replays them.
+    /// Captures (`*.hexannotation` or `*.scrawl`): bundle IDs resolve here, and `eval` replays them.
     pub captures: Option<PathBuf>,
 }
 
 impl RouterDirs {
-    /// Scrawl's layout under `router`: `decisions/`, `outbox/`, `deliveries/`, `learned.json`
-    /// and `eval/`, with the log and captures where the host says.
+    /// Private router layout under `router`: `decisions/`, `outbox/`, `deliveries/`, `retries/`,
+    /// `learned.json` and `eval/`, with the log and captures where the host says.
     pub fn under(router: &Path, log: Option<PathBuf>, captures: Option<PathBuf>) -> Self {
         Self {
             decisions: Some(router.join("decisions")),
             outbox: Some(router.join("outbox")),
             deliveries: Some(router.join("deliveries")),
+            retries: Some(router.join("retries")),
             learned: Some(router.join("learned.json")),
             log,
             eval: Some(router.join("eval")),
@@ -450,6 +478,42 @@ mod tests {
         assert!(!config.send_captures);
         assert_eq!(config.auto_send, AutoSend::Rules);
         assert_eq!(parse_scrawl_config("not json"), RouterConfig::default());
+    }
+
+    #[test]
+    fn jev_auto_send_needs_confident_and_both_experiments() {
+        let mut config = RouterConfig::default();
+        assert!(!config.jev_auto_send());
+        config.smart_routing = true;
+        config.jev_routing = true;
+        assert!(!config.jev_auto_send(), "Rules never auto-sends with Jev");
+        config.auto_send = AutoSend::Confident;
+        assert!(config.jev_auto_send());
+        config.jev_routing = false;
+        assert!(!config.jev_auto_send());
+    }
+
+    #[test]
+    fn terminal_rules_key_on_folders_but_never_home_or_root() {
+        let config = parse_scrawl_config(
+            r#"{"routing": {"terminals": {
+                "/p/board": "ses_b", "~/code/hex": "~/code/hex", "~": "ses_h", "/": "ses_r"}}}"#,
+        );
+        assert_eq!(config.terminals.len(), 4, "kept as written");
+        let home = crate::user_dirs::home_dir().unwrap();
+        let mut rules = config.terminal_rules();
+        rules.sort();
+        let hex = home.join("code/hex");
+        let mut expected = vec![
+            ("/p/board".to_owned(), PathBuf::from("ses_b")),
+            (hex.display().to_string(), hex),
+        ];
+        expected.sort();
+        assert_eq!(rules, expected);
+        let next = RouterConfig::default()
+            .with_rule(RuleKind::Terminal, "/p/board", "ses_b")
+            .unwrap();
+        assert_eq!(next.terminals["/p/board"], "ses_b");
     }
 
     #[test]

@@ -118,6 +118,29 @@ pub struct ScreenRecording {
     /// The movie, which may still be finishing: only what reads it waits ([`Movie::wait`]).
     pub video: Option<Movie>,
     pub duration_ms: u64,
+    /// Why there is no picture of the screen, when no frame was recorded: the summary says so
+    /// instead of showing anything.
+    pub no_screen: Option<String>,
+}
+
+/// Why a screen capture recorded no frame: what the screen source said, or the platform's reason.
+pub fn no_screen_reason(failure: Option<String>) -> String {
+    match failure {
+        Some(why) => why,
+        None if screen_capture_usable(false) => "the screen recorded no frames".into(),
+        None => format!("Screen Recording is off for {}", host_app_name()),
+    }
+}
+
+/// The app this process runs as: its `.app` bundle's name, else its executable's.
+fn host_app_name() -> String {
+    let exe = std::env::current_exe().unwrap_or_default();
+    exe.ancestors()
+        .find(|dir| dir.extension().is_some_and(|ext| ext == "app"))
+        .unwrap_or(&exe)
+        .file_stem()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "this app".into())
 }
 
 impl ScreenRecording {
@@ -225,7 +248,6 @@ pub enum Event {
     /// ⌥⇧S (or the configured shortcut) went down; `shortcut::Shortcut` decides what it means.
     CaptureShortcut,
     PasteLatestShortcut,
-    UndoStroke,
     RequestSnapshot,
     /// The iPhone mirror ended on its own (unplugged, never found, or access denied).
     PhoneEnded,
@@ -336,63 +358,62 @@ pub enum AudioIn {
     Microphone,
 }
 
-#[derive(Clone, Debug)]
-pub struct Start {
-    /// The capture's start on the boot-time nanosecond clock that audio and input timestamps share.
-    pub t0_boot_ns: u64,
-    pub target: Target,
-    pub bundle_dir: Option<PathBuf>,
-    pub audio: AudioIn,
-    pub window_log: bool,
-    pub note: Option<String>,
+/// How a screen capture's movie is recorded (macOS; elsewhere always compact).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MovieQuality {
+    /// Sized for agents: H.264, 1280 px long edge (2560 for a whole display, for crops).
+    #[default]
+    Compact,
+    /// For people: hardware HEVC (`capture_core::Encoder::Hevc`) at the size, frame rate, and
+    /// quality asked.
+    Full(MovieSize),
 }
 
-impl Default for Start {
+/// A [`MovieQuality::Full`] movie's size, frame rate, and quality.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MovieSize {
+    /// At most one pixel a point, so a Retina display records at its size in points.
+    pub one_x: bool,
+    /// The longest side in pixels; `None` keeps the source's (or one pixel a point's).
+    pub long_edge: Option<u32>,
+    pub fps: u32,
+    /// HEVC's constant quality, in hundredths.
+    pub quality: u8,
+    /// Also records other apps' audio (never Hex's) into `system.m4a`.
+    pub system_audio: bool,
+}
+
+impl Default for MovieSize {
+    /// Every pixel at up to 60 fps, at `capture_core`'s quality for Retina text.
     fn default() -> Self {
         Self {
-            t0_boot_ns: boot_time_ns(),
-            target: Target::ActiveDisplay,
-            bundle_dir: None,
-            audio: AudioIn::External,
-            window_log: true,
-            note: None,
+            one_x: false,
+            long_edge: None,
+            fps: 60,
+            quality: 70,
+            system_audio: false,
         }
     }
 }
 
-impl Start {
-    pub fn screen(target: TargetInfo) -> Self {
-        let window_log = target.mode == CaptureMode::Display;
-        Self {
-            t0_boot_ns: boot_time_ns(),
-            target: Target::Screen(target),
-            bundle_dir: None,
-            audio: AudioIn::External,
-            window_log,
-            note: None,
-        }
-    }
-
-    pub fn screen_with_mic(target: TargetInfo) -> Self {
-        Self::screen(target).with_audio(AudioIn::Microphone)
-    }
-
-    pub const fn with_audio(mut self, audio: AudioIn) -> Self {
-        self.audio = audio;
-        self
-    }
-
-    pub fn phone(device: Option<String>, name: Option<String>) -> Self {
-        Self {
-            t0_boot_ns: boot_time_ns(),
-            target: Target::Phone { device, name },
-            bundle_dir: None,
-            audio: AudioIn::None,
-            window_log: false,
-            note: None,
+impl MovieSize {
+    /// The long edge a source `points` large records at: one pixel a point with
+    /// [`Self::one_x`], capped at [`Self::long_edge`]. `None` keeps every pixel.
+    pub fn long_edge_for(self, points: (f64, f64)) -> Option<u32> {
+        let longest = points.0.max(points.1);
+        let one_x =
+            (self.one_x && longest.is_finite() && longest >= 1.0).then(|| longest.round() as u32);
+        match (one_x, self.long_edge) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
         }
     }
 }
+
+mod start;
+mod token;
+pub use start::Start;
+pub use token::{OutputBounds, PortalToken};
 
 #[derive(Clone, Debug, Default)]
 pub struct RouteContext {
@@ -834,6 +855,11 @@ pub fn capture_size(target: &TargetInfo, long_edge: f64) -> (u32, u32) {
 pub(crate) struct Sampler {
     pub target: TargetInfo,
     pub video_output_path: Option<PathBuf>,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub movie_quality: MovieQuality,
+    /// The screen-cast portal's token choice; ignored off Linux.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub portal_token: PortalToken,
     /// Scrawl's own windows to leave out of the recording.
     #[cfg_attr(any(target_os = "windows", target_os = "linux"), allow(dead_code))]
     pub excluded_window_ids: Arc<Mutex<Vec<u32>>>,
@@ -847,6 +873,10 @@ pub(crate) struct Sampler {
     pub stopping: Arc<AtomicBool>,
     pub urgent: Arc<AtomicBool>,
     pub frames: Arc<Mutex<CandidateBuffer>>,
+    /// Why the screen source gave up before the stop (Linux: the portal's picker was cancelled
+    /// or the stream never started), so the host can end the capture.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub failure: Arc<Mutex<Option<String>>>,
     /// Where the Windows recorder stores when its movie started (ms since `started_at`).
     #[cfg(target_os = "windows")]
     pub video_offset_ms: Arc<AtomicU64>,
@@ -859,6 +889,7 @@ pub struct ScreenCaptureSession {
     stopping: Arc<AtomicBool>,
     urgent_snapshot: Arc<AtomicBool>,
     frames: Arc<Mutex<CandidateBuffer>>,
+    failure: Arc<Mutex<Option<String>>>,
     sampler_thread: Option<JoinHandle<Option<Movie>>>,
     _recording: crate::retention::Recording,
 }
@@ -875,6 +906,8 @@ impl ScreenCaptureSession {
             excluded_window_ids,
             Arc::default(),
             CANDIDATE_BUDGET_BYTES,
+            MovieQuality::Compact,
+            PortalToken::None,
         )
     }
 
@@ -884,6 +917,8 @@ impl ScreenCaptureSession {
         excluded_window_ids: Arc<Mutex<Vec<u32>>>,
         own_windows_recorded: Arc<AtomicBool>,
         budget_bytes: usize,
+        movie_quality: MovieQuality,
+        portal_token: PortalToken,
     ) -> Self {
         let started_at = Instant::now();
         #[cfg(target_os = "macos")]
@@ -895,6 +930,8 @@ impl ScreenCaptureSession {
         let thread_stopping = Arc::clone(&stopping);
         let thread_urgent = Arc::clone(&urgent_snapshot);
         let thread_frames = Arc::clone(&frames);
+        let failure = Arc::new(Mutex::new(None));
+        let thread_failure = Arc::clone(&failure);
         let sampler_target = target;
         let sampler_thread = thread::Builder::new()
             .name("scrawl-frame-sampler".into())
@@ -902,6 +939,8 @@ impl ScreenCaptureSession {
                 platform::run_sampler(Sampler {
                     target: sampler_target,
                     video_output_path,
+                    movie_quality,
+                    portal_token,
                     excluded_window_ids,
                     own_windows_recorded,
                     started_at,
@@ -910,6 +949,7 @@ impl ScreenCaptureSession {
                     stopping: thread_stopping,
                     urgent: thread_urgent,
                     frames: thread_frames,
+                    failure: thread_failure,
                     #[cfg(target_os = "windows")]
                     video_offset_ms: Arc::new(AtomicU64::new(0)),
                 })
@@ -921,9 +961,19 @@ impl ScreenCaptureSession {
             stopping,
             urgent_snapshot,
             frames,
+            failure,
             sampler_thread,
             _recording: crate::retention::Recording::start(),
         }
+    }
+
+    /// Why the screen source gave up before the stop, if it did: nothing more of the screen
+    /// will be recorded.
+    pub fn failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     pub fn request_immediate_frame(&self) {
@@ -956,14 +1006,14 @@ impl ScreenCaptureSession {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             CandidateBuffer::new(0),
         );
-        let mut collected = buffer.into_frames();
-        if collected.is_empty() {
-            collected.push(crate::render::render_synthetic_demo_frame(1280, 800, 0, 0));
-        }
+        let frames = buffer.into_frames();
+        // Never a made-up frame: the capture goes with its voice and marks alone, and says why.
+        let no_screen = frames.is_empty().then(|| no_screen_reason(self.failure()));
         ScreenRecording {
-            frames: collected,
+            frames,
             video,
             duration_ms: duration_ms.max(100),
+            no_screen,
         }
     }
 }
@@ -1065,7 +1115,6 @@ pub enum InputEvent {
     Flag {
         t_ms: u64,
     },
-    UndoStroke,
 }
 
 /// Whether `shift` is held alone without other modifiers and is not left over from a multi-modifier
@@ -1145,8 +1194,8 @@ impl InputSink {
         self.button_down(t_ms, x, y, false, true);
     }
 
-    pub fn shift_up(&self, t_ms: u64, x: f64, y: f64) -> bool {
-        self.telemetry.shift_up(t_ms, x, y)
+    pub fn shift_up(&self) -> bool {
+        self.telemetry.shift_up()
     }
 
     pub fn scroll(&self, t_ms: u64, x: f64, y: f64, dx: f64, dy: f64) {
@@ -1175,10 +1224,6 @@ impl InputSink {
 
     pub fn flag(&self, t_ms: u64) {
         self.send(InputEvent::Flag { t_ms });
-    }
-
-    pub fn undo_stroke(&self) -> bool {
-        self.telemetry.undo_last_stroke()
     }
 
     pub fn snapshot(&self) -> InkSnapshot {
@@ -1609,7 +1654,7 @@ impl SharedCaptureTelemetry {
             .push(event);
     }
 
-    /// The left button went down with only ⇧ held: a pin if it comes up as a click (`shift_up`).
+    /// The left button went down with only ⇧ held: drawing, never a click (`shift_up`).
     pub fn shift_down(&self, t_ms: u64, screen_x: f64, screen_y: f64) {
         if !self.contains_screen_point(screen_x, screen_y) {
             return;
@@ -1625,65 +1670,15 @@ impl SharedCaptureTelemetry {
             Some((t_ms, screen_x, screen_y, frame));
     }
 
-    /// The button of a ⇧-press came up (with or without ⇧ still held). A ⇧-click drops the next
-    /// numbered pin where it went down, unless ink was already drawn in this ⇧ hold: a click in
-    /// the middle of a drawing belongs to the drawing, so it neither pins nor counts as a click.
-    /// A ⇧-drag is left to the ink the poller is drawing. Returns whether a ⇧-press was waiting,
-    /// so the release isn't also taken as a click's.
-    pub fn shift_up(&self, t_ms: u64, screen_x: f64, screen_y: f64) -> bool {
-        let Some((t0, x0, y0, start_frame)) = self
-            .shift_press
+    /// The button of a ⇧-press came up (with or without ⇧ still held). A ⇧-press is part of
+    /// the drawing, never a click: returns whether one was waiting, so the release isn't taken
+    /// as a click's.
+    pub fn shift_up(&self) -> bool {
+        self.shift_press
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
-        else {
-            return false;
-        };
-        let frame = *self
-            .target_frame
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !same_target_frame(start_frame, frame)
-            || !is_pin_click((t0, x0, y0), (t_ms, screen_x, screen_y))
-        {
-            return true;
-        }
-        {
-            let mut live = self
-                .live_ink
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if live.as_ref().is_some_and(|ink| drew_before(ink, t0)) {
-                return true;
-            }
-            // ⇧ draws as it's held, so the live ink is only the click's jitter; further ink
-            // starts a new stroke.
-            *live = None;
-        }
-        let (nx, ny, fw, fh) = self.normalize_point(x0, y0);
-        let mut strokes = self
-            .strokes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let number = strokes.iter().filter(|s| s.pin.is_some()).count() as u32 + 1;
-        strokes.push(Stroke {
-            t0,
-            t1: t_ms,
-            fw,
-            fh,
-            on: None,
-            pin: Some(number),
-            laser: false,
-            pts: vec![
-                (nx * SCALE as f32).round() as i32,
-                (ny * SCALE as f32).round() as i32,
-                0,
-            ],
-        });
-        drop(strokes);
-        self.window_log_request.store(true, Ordering::Release);
-        let _ = self.ui_sender.try_send(Event::RequestSnapshot);
-        true
+            .is_some()
     }
 
     /// The helper process whose window is the capture target (the iPhone mirror).
@@ -1838,7 +1833,7 @@ impl SharedCaptureTelemetry {
 
     pub fn handle_input_with(&self, event: InputEvent, on_own_window: impl Fn(f64, f64) -> bool) {
         match event {
-            // A ⇧-press is never a click: a ⇧-click drops a pin, a ⇧-drag is ink.
+            // A ⇧-press is never a click: ⇧ is drawing.
             InputEvent::ButtonDown {
                 t_ms,
                 x,
@@ -1861,7 +1856,7 @@ impl SharedCaptureTelemetry {
                 right,
                 shift_only,
             } => {
-                let shift_press = !right && self.shift_up(t_ms, x, y);
+                let shift_press = !right && self.shift_up();
                 if !shift_press && !shift_only {
                     self.pointer_up(t_ms, x, y, right);
                 }
@@ -1891,9 +1886,6 @@ impl SharedCaptureTelemetry {
             }
             InputEvent::Flag { t_ms } => {
                 self.flag_at(t_ms);
-            }
-            InputEvent::UndoStroke => {
-                let _ = self.undo_last_stroke();
             }
         }
     }
@@ -1976,22 +1968,6 @@ impl SharedCaptureTelemetry {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         )
-    }
-
-    pub fn undo_last_stroke(&self) -> bool {
-        let mut live = self
-            .live_ink
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if live.take().is_some() {
-            return true;
-        }
-        drop(live);
-        self.strokes
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop()
-            .is_some()
     }
 
     pub fn ink_snapshot(&self) -> InkSnapshot {
@@ -2091,16 +2067,8 @@ pub fn on_own_window(
 
 /// A press that moves less than this (points) before it's let go is a click, not a drag.
 pub const CLICK_SLOP_PT: f32 = 12.0;
-/// A ⇧-press held still for longer than this drops no pin.
-pub const PIN_MAX_PRESS_MS: u64 = 1_000;
 /// Ink spanning less than this (points) is a stationary ⇧ tap, not a stroke.
 pub const MIN_INK_SPAN_PT: f32 = 6.0;
-
-/// Whether a ⇧-press (`t`, global `x`, `y`) let go at `up` is a ⇧-click, which drops a pin.
-pub fn is_pin_click(down: (u64, f64, f64), up: (u64, f64, f64)) -> bool {
-    up.0.saturating_sub(down.0) <= PIN_MAX_PRESS_MS
-        && ((up.1 - down.1).hypot(up.2 - down.2) as f32) < CLICK_SLOP_PT
-}
 
 /// Whether `stroke`'s points before `before_ms` reach at least `MIN_INK_SPAN_PT` from its start.
 pub fn drew_before(stroke: &Stroke, before_ms: u64) -> bool {
@@ -2251,8 +2219,27 @@ pub fn is_frontmost_terminal() -> bool {
 }
 
 /// Writes all bundle artifacts (`scrawl.json`, `summary.md`, `contact-sheet.png`, `frames/frame-XX.png`)
-/// into a new or specified `.scrawl` bundle directory.
+/// into a new or specified `.scrawl` bundle directory. The manifest comes last, whole, so a
+/// bundle with one is complete.
 pub fn write_bundle_artifacts(
+    out_dir: &Path,
+    bundle: &crate::model::ScrawlBundle,
+    annotated_frames: &[(crate::model::Keyframe, RgbaFrame)],
+    contact_sheet: &RgbaFrame,
+    summary_md: &str,
+) -> Result<()> {
+    write_bundle_files(out_dir, bundle, annotated_frames, contact_sheet, summary_md)?;
+    publish_manifest(out_dir, bundle)
+}
+
+/// Writes `scrawl.json` atomically (a temporary file renamed into place): the last step of a
+/// build, which marks the bundle finished.
+pub fn publish_manifest(out_dir: &Path, bundle: &crate::model::ScrawlBundle) -> Result<()> {
+    scrawl_router::bundle::publish(out_dir, bundle)
+}
+
+/// Everything [`write_bundle_artifacts`] writes except the manifest.
+pub fn write_bundle_files(
     out_dir: &Path,
     bundle: &crate::model::ScrawlBundle,
     annotated_frames: &[(crate::model::Keyframe, RgbaFrame)],
@@ -2285,8 +2272,6 @@ pub fn write_bundle_artifacts(
         Ok(())
     })?;
 
-    let manifest_bytes = serde_json::to_vec_pretty(bundle)?;
-    crate::routing::undo::write_private(&out_dir.join("scrawl.json"), &manifest_bytes)?;
     crate::routing::undo::write_private(&out_dir.join("summary.md"), summary_md.as_bytes())?;
 
     Ok(())
@@ -2300,12 +2285,14 @@ pub fn is_scrawl_app_running() -> bool {
     {
         use objc2_app_kit::NSRunningApplication;
         use objc2_foundation::NSString;
-        let current_pid = std::process::id() as i32;
-        let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
-            &NSString::from_str(SCRAWL_BUNDLE_ID),
-        );
-        apps.iter()
-            .any(|app| app.processIdentifier() != current_pid && !app.isTerminated())
+        objc2::rc::autoreleasepool(|_| {
+            let current_pid = std::process::id() as i32;
+            let apps = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+                &NSString::from_str(SCRAWL_BUNDLE_ID),
+            );
+            apps.iter()
+                .any(|app| app.processIdentifier() != current_pid && !app.isTerminated())
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -2708,6 +2695,8 @@ impl Engine {
                     Arc::clone(&telemetry.excluded_window_ids),
                     Arc::clone(&own.recorded),
                     engine_cfg.candidate_budget_bytes(),
+                    req.movie,
+                    req.portal_token,
                 );
                 self.host
                     .metric("sck_start_ms", stage.elapsed().as_secs_f64() * 1_000.0);
@@ -2846,6 +2835,15 @@ impl Capture {
         match &self.source {
             InnerSource::Phone(session) => session.has_ended(),
             InnerSource::Screen { .. } => false,
+        }
+    }
+
+    /// Why the screen source gave up before the stop, if it did (Linux: the portal's picker
+    /// was cancelled): the capture has nothing more to record.
+    pub fn screen_failure(&self) -> Option<String> {
+        match &self.source {
+            InnerSource::Screen { session, .. } => session.failure(),
+            InnerSource::Phone(_) => None,
         }
     }
 
@@ -3107,7 +3105,7 @@ impl SealedCapture {
                     self.host.log(&format!("iPhone capture failed: {error:#}"));
                 }
                 finalized.map(|(dir, bundle, summary)| {
-                    let words = bundle.transcript.words.len();
+                    let words = crate::transcribe::word_count(&bundle.transcript);
                     let duration_ms = bundle.duration_ms;
                     let missing_transcript = bundle
                         .transcript
@@ -3159,7 +3157,7 @@ impl SealedCapture {
                     Some(&self.engine_cfg),
                 )
                 .map(|(dir, bundle, summary)| {
-                    let words = bundle.transcript.words.len();
+                    let words = crate::transcribe::word_count(&bundle.transcript);
                     let missing_transcript = bundle
                         .transcript
                         .missing
@@ -3223,6 +3221,7 @@ mod tests {
             Some(Movie::written(worker_path, 120))
         });
         let session = ScreenCaptureSession {
+            failure: Arc::default(),
             started_at: Instant::now(),
             stopping,
             urgent_snapshot: Arc::new(AtomicBool::new(false)),
@@ -3240,6 +3239,31 @@ mod tests {
             Some((path.clone(), 120))
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A capture stopped with no picture names the screen source's failure when it gave one, and
+    /// otherwise the platform's reason, never that failure string.
+    #[test]
+    fn a_capture_with_no_frames_says_why_the_screen_gave_nothing() {
+        let stop_with = |failure: Option<&str>| {
+            ScreenCaptureSession {
+                failure: Arc::new(Mutex::new(failure.map(str::to_owned))),
+                started_at: Instant::now(),
+                stopping: Arc::new(AtomicBool::new(false)),
+                urgent_snapshot: Arc::new(AtomicBool::new(false)),
+                frames: Arc::new(Mutex::new(CandidateBuffer::new(1 << 20))),
+                sampler_thread: None,
+                _recording: crate::retention::Recording::start(),
+            }
+            .stop()
+            .no_screen
+        };
+        let failure = "the screen sharing stream sent no frames";
+        assert_eq!(stop_with(Some(failure)).as_deref(), Some(failure));
+        let reason = stop_with(None).expect("a stopped capture with no frame still says why");
+        assert_ne!(reason, failure);
+        #[cfg(target_os = "linux")]
+        assert_eq!(reason, "the screen recorded no frames");
     }
 
     /// Clicks on `scrawl-helper`'s windows (the SwiftUI capsule, Settings, onboarding) are
@@ -3598,21 +3622,11 @@ mod tests {
         telemetry
     }
 
+    /// The poller draws ink while ⇧ is held. A ⇧-click is part of the drawing, never a click:
+    /// the stroke carries on whole, and a ⇧-click with nothing drawn (only its own jitter)
+    /// leaves no stroke once ⇧ comes up.
     #[test]
-    fn a_long_still_shift_press_drops_no_pin() {
-        let down = (1_000, 10.0, 10.0);
-        let slop = f64::from(CLICK_SLOP_PT);
-        assert!(is_pin_click(down, (1_150, 14.0, 13.0)));
-        assert!(is_pin_click(down, (1_000 + PIN_MAX_PRESS_MS, 10.0, 10.0)));
-        assert!(!is_pin_click(down, (2_500, 10.0, 10.0)));
-        assert!(!is_pin_click(down, (1_100, 10.0, 10.0 + slop)));
-    }
-
-    /// The poller draws ink while ⇧ is held. A ⇧-click after ink was drawn in the same hold is
-    /// part of the drawing: no pin, and the stroke carries on whole. A ⇧-click with nothing drawn
-    /// first (only its own jitter) drops a pin and leaves no stroke.
-    #[test]
-    fn a_shift_click_mid_drawing_drops_no_pin() {
+    fn a_shift_click_is_part_of_the_drawing() {
         let telemetry = session(1000.0, 1000.0);
         let ink = |pts: &[(i32, i32, i32)]| Stroke {
             t0: 0,
@@ -3635,7 +3649,7 @@ mod tests {
         ]);
         *telemetry.live_ink.lock().unwrap() = Some(line.clone());
         telemetry.shift_down(press, 200.0, 500.0);
-        assert!(telemetry.shift_up(press + 80, 201.0, 500.0));
+        assert!(telemetry.shift_up());
         assert_eq!(telemetry.live_ink.lock().unwrap().as_ref(), Some(&line));
         // Letting go of ⇧ commits it as one stroke.
         let at = (200.0, 500.0);
@@ -3645,25 +3659,26 @@ mod tests {
         *telemetry.live_ink.lock().unwrap() = Some(ink(&[(s / 10, s / 10, 0), (s / 5, s / 10, 1)]));
         let t = telemetry.elapsed_ms() + 5_000;
         telemetry.shift_down(t, 200.0, 100.0);
-        assert!(telemetry.shift_up(t + 60, 200.0, 100.0));
+        assert!(telemetry.shift_up());
         *telemetry.live_ink.lock().unwrap() = None;
 
-        // A ⇧-click with only its own few points of jitter is a pin.
+        // A ⇧-click with only its own few points of jitter leaves nothing.
         let jitter = ink(&[(s / 2, s / 2, 0), (s / 2 + 2, s / 2, 30)]);
         *telemetry.live_ink.lock().unwrap() = Some(jitter);
         let t = telemetry.elapsed_ms();
         telemetry.shift_down(t, 500.0, 500.0);
-        assert!(telemetry.shift_up(t + 60, 500.0, 500.0));
-        assert!(telemetry.live_ink.lock().unwrap().is_none());
+        assert!(telemetry.shift_up());
+        assert!(!telemetry.shift_up(), "one press, one release");
+        track_shift_ink(&telemetry, (500.0, 500.0), false, true);
 
         let (events, strokes) = telemetry.finish_session();
         assert!(events.is_empty(), "{events:?}");
         let kinds: Vec<_> = strokes.iter().map(|s| (s.pin, s.pts.len() / 3)).collect();
-        assert_eq!(kinds, vec![(None, 3), (Some(1), 1)]);
+        assert_eq!(kinds, vec![(None, 3)]);
     }
 
     #[test]
-    fn shift_clicks_drop_pins_from_polled_buttons_too() {
+    fn shift_clicks_from_polled_buttons_are_neither_clicks_nor_pins() {
         let telemetry = session(1000.0, 1000.0);
         let mut prev = [false; 2];
         // ⇧-clicks at a point, the second on Scrawl's own window.
@@ -3674,13 +3689,11 @@ mod tests {
         }
         let (events, strokes) = telemetry.finish_session();
         assert!(events.is_empty(), "{events:?}");
-        assert_eq!(strokes.len(), 1);
-        assert_eq!(strokes[0].pin, Some(1));
-        assert_eq!(strokes[0].normalized_points(), vec![[0.25, 0.75]]);
+        assert!(strokes.is_empty(), "{strokes:?}");
     }
 
     #[test]
-    fn input_sink_routes_clicks_pins_ink_and_chord_release() {
+    fn input_sink_routes_clicks_ink_and_chord_release() {
         let telemetry = session(1000.0, 1000.0);
         let sink = InputSink::new(Arc::clone(&telemetry));
 
@@ -3699,16 +3712,11 @@ mod tests {
         sink.ink(160, 180.0, 200.0, false);
         assert_eq!(sink.snapshot().strokes.len(), 1);
 
-        // Shift-click pin via pointer_down/up while shift_held is active.
+        // A Shift-click (pointer_down/up while shift_held) is neither a click nor a pin.
         sink.ink(200, 500.0, 500.0, true);
         sink.pointer_down(210, 500.0, 500.0);
         sink.pointer_up(240, 500.0, 500.0, false);
         sink.ink(250, 500.0, 500.0, false);
-        assert_eq!(sink.snapshot().strokes.len(), 2);
-        assert_eq!(sink.snapshot().strokes[1].pin, Some(1));
-
-        // Undo removes the pin, leaving the ink stroke.
-        assert!(sink.undo_stroke());
         assert_eq!(sink.snapshot().strokes.len(), 1);
 
         // Key chord and flag.
@@ -3783,6 +3791,7 @@ mod tests {
         buf.push(RgbaFrame::new(0, 20, 10, vec![40; 20 * 10 * 4]), false);
         buf.push(RgbaFrame::new(500, 20, 10, vec![80; 20 * 10 * 4]), true);
         let screen_session = ScreenCaptureSession {
+            failure: Arc::default(),
             started_at: Instant::now(),
             stopping: Arc::new(AtomicBool::new(false)),
             urgent_snapshot: Arc::new(AtomicBool::new(false)),
@@ -3906,6 +3915,7 @@ mod tests {
             host_narration: false,
             source: InnerSource::Screen {
                 session: ScreenCaptureSession {
+                    failure: Arc::default(),
                     started_at: Instant::now(),
                     stopping: Arc::clone(&stopping1),
                     urgent_snapshot: Arc::new(AtomicBool::new(false)),
@@ -3944,6 +3954,7 @@ mod tests {
             host_narration: false,
             source: InnerSource::Screen {
                 session: ScreenCaptureSession {
+                    failure: Arc::default(),
                     started_at: Instant::now(),
                     stopping: Arc::new(AtomicBool::new(false)),
                     urgent_snapshot: Arc::new(AtomicBool::new(false)),
@@ -4052,7 +4063,7 @@ mod tests {
         assert_eq!(capture_size(&display, CANDIDATE_EDGE), (480, 310));
         let region = target(CaptureMode::Region, 480.0, 320.0);
         assert_eq!(capture_size(&region, CANDIDATE_EDGE), (480, 320));
-        if cfg!(target_os = "windows") {
+        if cfg!(any(target_os = "windows", target_os = "linux")) {
             // Frames are in pixels: never upscaled past the screen's own.
             assert_eq!(capture_size(&display, 2560.0), (1728, 1116));
             assert_eq!(capture_size(&region, 1280.0), (480, 320));

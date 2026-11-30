@@ -29,6 +29,16 @@
       </array>
     </dict>
   </array>
+  <key>UTExportedTypeDeclarations</key>
+  <array>
+    <dict>
+      <key>UTTypeIdentifier</key><string>anomaly.hex.annotation</string>
+      <key>UTTypeDescription</key><string>Hex Annotation</string>
+      <key>UTTypeConformsTo</key><array><string>com.apple.package</string></array>
+      <key>UTTypeTagSpecification</key>
+      <dict><key>public.filename-extension</key><array><string>hexannotation</string></array></dict>
+    </dict>
+  </array>
   <key>CFBundleShortVersionString</key>
   <string>2.0.9</string>
   <key>CFBundleVersion</key>
@@ -49,5 +59,7 @@
   <string>Hex reads your calendar on this Mac to remind you before meetings and title their recordings. Nothing leaves your Mac.</string>
   <key>NSMicrophoneUsageDescription</key>
   <string>Hex uses your microphone for private local dictation and does not store the captured audio.</string>
+  <key>SUPublicEDKey</key>
+  <string>mIek27lttJe8cIBqVZFhh6reRKjpTx1h9ZY9OKWPtuM=</string>
 </dict>
 </plist>

@@ -1,7 +1,7 @@
 //! `/streams`: live transcription of an app's own audio on the dictation
 //! engine's model (`docs/streams.md`). The routes are thin; the stream
 //! itself, its windows, and dictation priority live in
-//! `crate::transcription_stream`.
+//! `crate::transcription::stream`.
 
 use std::io::Write;
 use std::net::TcpStream;
@@ -15,7 +15,7 @@ use super::{
     HttpContext, HttpRequest, HttpResponse, RequestAction, body_read_response, generate_token,
     json_post_action, read_body_bounded, write_response, write_sse, write_sse_headers,
 };
-use crate::transcription_stream::{
+use crate::transcription::stream::{
     CreateError, End, LEASE, PushError, SAMPLE_RATE, SampleFormat, Stream,
 };
 
@@ -39,7 +39,11 @@ pub(super) enum StreamAction {
         body_prefix: Vec<u8>,
     },
     Events(Arc<Stream>),
-    Finish(Arc<Stream>),
+    Finish {
+        stream: Arc<Stream>,
+        /// `process=global` was asked for; the guard holds its one slot.
+        processing: Option<super::processing::Guard>,
+    },
 }
 
 pub(super) fn create_action(request: HttpRequest) -> RequestAction {
@@ -100,7 +104,16 @@ pub(super) fn route(
             })
         }
         ("GET", "events") => RequestAction::Stream(StreamAction::Events(stream)),
-        ("POST", "finish") => RequestAction::Stream(StreamAction::Finish(stream)),
+        ("POST", "finish") => {
+            let processing = match super::processing::wanted(&request.path) {
+                Ok(wanted) => match super::processing::gate(wanted, &context.processing) {
+                    Ok(processing) => processing,
+                    Err(response) => return respond(response),
+                },
+                Err(code) => return respond(HttpResponse::code(400, code)),
+            };
+            RequestAction::Stream(StreamAction::Finish { stream, processing })
+        }
         ("POST", "cancel") => {
             stream.cancel();
             respond(HttpResponse::empty(204))
@@ -126,7 +139,7 @@ pub(super) fn handle(connection: &mut TcpStream, action: StreamAction, context: 
             body_prefix,
         } => audio(connection, &stream, content_length, body_prefix, context),
         StreamAction::Events(stream) => return events(connection, &stream, context),
-        StreamAction::Finish(stream) => finish(&stream, context),
+        StreamAction::Finish { stream, processing } => finish(&stream, processing, context),
     };
     if let Err(error) = write_response(connection, response) {
         tracing::debug!(%error, "stream client disconnected");
@@ -170,7 +183,7 @@ fn create(
     let model = match request
         .model
         .as_deref()
-        .map(str::parse::<crate::transcription_models::TranscriptionModelId>)
+        .map(str::parse::<crate::transcription::models::TranscriptionModelId>)
     {
         None => None,
         Some(Ok(model)) => Some(model),
@@ -252,21 +265,32 @@ fn audio(
     }
 }
 
-fn finish(stream: &Stream, context: &HttpContext) -> HttpResponse {
+fn finish(
+    stream: &Stream,
+    guard: Option<super::processing::Guard>,
+    context: &HttpContext,
+) -> HttpResponse {
     let stop = || context.shutdown.load(Ordering::Acquire);
     match stream.finish(FINISH_TIMEOUT, &stop) {
         Some(End::Final {
             text,
             segments,
             duration_ms,
-        }) => HttpResponse::json(
-            200,
-            &serde_json::json!({
-                "text": text,
+        }) => {
+            let mut response = serde_json::json!({
+                "text": &text,
                 "segments": segments,
                 "durationMs": duration_ms,
-            }),
-        ),
+            });
+            super::processing::attach(
+                &mut response,
+                guard.as_ref(),
+                &text,
+                &stream.selection.language,
+                &context.shutdown,
+            );
+            HttpResponse::json(200, &response)
+        }
         Some(End::Failed { code, message }) => HttpResponse::json(
             409,
             &serde_json::json!({ "code": code, "message": message }),
@@ -321,11 +345,11 @@ mod tests {
 
     use super::super::{LocalApi, LocalApiOptions, current_health};
     use super::*;
-    use crate::events::EventLog;
+    use crate::desktop::events::EventLog;
 
     static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
-    fn start(stream_engine: Option<crate::transcription_stream::EngineSource>) -> LocalApi {
+    fn start(stream_engine: Option<crate::transcription::stream::EngineSource>) -> LocalApi {
         let directory = std::env::temp_dir().join(format!(
             "hex-streams-{}-{}",
             std::process::id(),
@@ -458,7 +482,7 @@ mod tests {
 
     #[test]
     fn create_validates_the_format_and_the_loaded_model_and_admits_one_stream() {
-        let api = start(Some(crate::transcription_stream::tests::fake_source()));
+        let api = start(Some(crate::transcription::stream::tests::fake_source()));
         for (body, status, code) in [
             (
                 r#"{"sampleFormat":"f32le","sampleRate":44100}"#,
@@ -503,7 +527,7 @@ mod tests {
 
     #[test]
     fn a_stream_takes_bounded_audio_from_its_owner_and_finishes_with_its_segments() {
-        let api = start(Some(crate::transcription_stream::tests::fake_source()));
+        let api = start(Some(crate::transcription::stream::tests::fake_source()));
         let (id, owner) = created(&api);
         let half_second = [0.0_f32; 8_000]
             .iter()

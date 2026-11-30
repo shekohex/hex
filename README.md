@@ -1,325 +1,142 @@
-<p align="center">
-  <img src=".github/assets/hex-icon.png" width="96" height="96" alt="Hex app icon" />
-</p>
+# Hex
 
-<h1 align="center">Hex</h1>
+<a href="https://opencode.ai"><picture><source media="(prefers-color-scheme: dark)" srcset="https://opencode.ai/brand/badges/opencode-built-with-g-dark-20.svg"><img alt="Built with OpenCode" src="https://opencode.ai/brand/badges/opencode-built-with-g-light-20.svg" height="20" /></picture></a>
 
-<p align="center">
-  <strong>Speak. It appears.</strong><br />
-  Local-first voice dictation, built in Rust.
-</p>
+Hex is local voice dictation for Mac, Windows and Linux. Hold a key, speak, and
+it pastes.
 
-<p align="center">
-  <a href="https://anoma.ly/hex/"><strong>Download for Mac, Windows, or Linux</strong></a>
-  · <a href="docs/windows.md">Windows beta</a>
-  · <a href="docs/linux.md">Linux beta</a>
-  · <a href="sdk/typescript/README.md">TypeScript SDK</a>
-  · <a href="CONTRIBUTING.md">Contributing</a>
-</p>
+## How it works
 
-Hex is local-first voice dictation for Apple silicon Macs running macOS 15 or
-newer. Hold a shortcut, speak, and release. Hex transcribes on your Mac and
-pastes the result into the app you are using.
+- hold the shortcut, speak, then let go
+- Hex transcribes on your device and pastes into whatever app you're in
+- the first run downloads a speech model; after that nothing leaves your machine
+- experimental features live in Labs, at the bottom of the sidebar
 
-- **On-device transcription.** Download a local speech model during setup;
-  ordinary dictation does not require OpenCode or a cloud transcription service.
-- **Your words, your way.** Choose a shortcut, language, and model. Use Modes for
-  corrections, application-specific behavior, and optional text processing.
-- **Optional voice tools.** Enable Voice Action or voice commands when you need
-  them. Both start off; provider-backed rewriting is separate from local speech
-  recognition.
+## What it does
 
-The macOS app is available now. The [Windows beta](#windows-beta) covers x64 and
-ARM64 PCs, and the [Linux beta](#linux-beta) covers x86_64 X11 and compatible
-wlroots Wayland compositors. See [Privacy and local data](#privacy-and-local-data)
-for what stays on your device and what optional features send to a provider.
+- hold the shortcut to dictate, or set Shortcut mode to Tap to start and stop
+  with a press
+- the text lands at the cursor in whatever app you're in
+- Option-Shift-V pastes the last dictation again (Ctrl-Alt-V on Windows and Linux)
+- History keeps your dictations, searchable, for 7 days by default
+- Output runs every dictation through steps you choose (word replacements,
+  built-in cleanups, your own scripts, an optional OpenCode rewrite), with
+  different steps per app or website
+- Vocabulary is one list of names Hex should know; Whisper and Qwen3-ASR read
+  it while transcribing, Parakeet models read it with Labs › Vocabulary help
+  on, and the OpenCode rewrite uses it
+- Annotate records the screen while you draw and talk, on macOS, Linux and
+  Windows (GNOME Wayland needs Labs › Annotate on GNOME)
+- an authenticated local API and the [TypeScript SDK](sdk/typescript/README.md)
+  transcribe with the same model, for your own tools
+- Meetings is a macOS lab that records a call and writes the transcript
 
-## Install Hex
+Output and History:
 
-### Downloads
+<img src="docs/images/output.png" width="600" alt="Hex output: the steps every dictation runs, a Try box, and different steps per app">
 
-Builds from the dev channel, published on every change to `dev`:
+<img src="docs/images/history.png" width="600" alt="Hex history: past dictations, a search field, and one entry's raw transcript, app, processing and model">
 
-| Platform | Dev |
-| --- | --- |
-| macOS (Apple silicon) | [DMG](https://anoma.ly/release/hex/desktop/dev/macos-arm64-dmg) |
-| Windows x64 | [Installer](https://anoma.ly/release/hex/desktop/dev/windows-x64-setup) |
-| Windows ARM64 | [Installer](https://anoma.ly/release/hex/desktop/dev/windows-arm64-setup) |
-| Linux x86_64 | [Executable](https://anoma.ly/release/hex/desktop/dev/linux-x64) |
-| Linux x86_64 (Debian, Ubuntu) | [.deb](https://anoma.ly/release/hex/desktop/dev/linux-x64-deb) |
-| Linux x86_64 (Fedora, openSUSE) | [.rpm](https://anoma.ly/release/hex/desktop/dev/linux-x64-rpm) |
-| Linux ARM64 | [Executable](https://anoma.ly/release/hex/desktop/dev/linux-arm64) |
-| Linux ARM64 (Debian, Ubuntu) | [.deb](https://anoma.ly/release/hex/desktop/dev/linux-arm64-deb) |
-| Linux ARM64 (Fedora, openSUSE) | [.rpm](https://anoma.ly/release/hex/desktop/dev/linux-arm64-rpm) |
+## Speech models
 
-Updater files: [macOS ZIP](https://anoma.ly/release/hex/desktop/dev/macos-arm64),
-[Windows x64 EXE](https://anoma.ly/release/hex/desktop/dev/windows-x64),
-[Windows ARM64 EXE](https://anoma.ly/release/hex/desktop/dev/windows-arm64).
-Windows links work once Windows signing is configured. On Linux you can also
-use `yay -S hex-bin` or the install script below.
+Hex downloads one model the first time it runs and transcribes with it on your
+machine from then on. On an English system that's Parakeet Unified English: it
+writes while you talk, so the text is ready when you let go. Other languages
+start with the model recommended for them. That model also serves meetings and
+`hex transcribe`.
 
-With Homebrew:
+Settings' picker offers more, among others:
 
-```sh
-brew install --cask anomalyco/tap/hex
-```
+- Parakeet v3: 25 European languages, and it hears which one you speak
+- Cohere Transcribe: the fewest wrong words, in 14 languages; a big download
+- Whisper large-v3-turbo: almost any language, and it reads your vocabulary
+- Qwen3-ASR 0.6B: Chinese and 29 more, and it reads your vocabulary
+- SenseVoice Small: Chinese, Japanese, Korean and English; a small download
+- Nemotron 3.5 ASR: writes while you talk, in 27 languages
+- Granite Speech 5.0: IBM's model, seven languages, with punctuation
+- one-language models: ivrit.ai Whisper for Hebrew, GigaAM v3 for Russian,
+  NB-Whisper for Norwegian, KB-Whisper for Swedish, QwenCleo-ASR for Egyptian
+  Arabic
+- more English models: Parakeet v2 and Underdog Bark 3.0
 
-Then launch Hex from Applications and complete setup.
+Add a GGUF model of your own with "Add model file…" in the picker; see
+[your own speech models](docs/features/own-models.md).
 
-The cask installs the same signed app and keeps its built-in updater. Existing
-DMG installations can keep using **Check for Updates**; Homebrew does not migrate
-or forcibly replace another app already named `Hex.app`.
+## Downloads
 
-Or install manually:
+Stable is the current release. Dev is the newest build of `dev` and updates
+itself from the dev channel. The [changelog](https://anoma.ly/hex/changelog)
+says what each release changed.
 
-1. [Download the latest signed DMG](https://anoma.ly/hex/files/releases/HEX-latest-arm64.dmg) and open it.
-2. Drag `Hex.app` into Applications, then launch it.
-3. Complete the permission and model steps in setup.
+| Platform | Stable | Dev |
+| --- | --- | --- |
+| macOS (Apple silicon) | [DMG](https://anoma.ly/hex/download/macos-arm64-dmg) | [DMG](https://anoma.ly/hex/download/dev/macos-arm64-dmg) |
+| Windows x64 | [Installer](https://anoma.ly/hex/download/windows-x64-setup) | [Installer](https://anoma.ly/hex/download/dev/windows-x64-setup) |
+| Windows ARM64 | [Installer](https://anoma.ly/hex/download/windows-arm64-setup) | [Installer](https://anoma.ly/hex/download/dev/windows-arm64-setup) |
+| Linux x86_64 | [Executable](https://anoma.ly/hex/download/linux-x64) | [Executable](https://anoma.ly/hex/download/dev/linux-x64) |
+| Linux x86_64 (Debian, Ubuntu) | [.deb](https://anoma.ly/hex/download/linux-x64-deb) | [.deb](https://anoma.ly/hex/download/dev/linux-x64-deb) |
+| Linux x86_64 (Fedora, openSUSE) | [.rpm](https://anoma.ly/hex/download/linux-x64-rpm) | [.rpm](https://anoma.ly/hex/download/dev/linux-x64-rpm) |
+| Linux ARM64 | [Executable](https://anoma.ly/hex/download/linux-arm64) | [Executable](https://anoma.ly/hex/download/dev/linux-arm64) |
+| Linux ARM64 (Debian, Ubuntu) | [.deb](https://anoma.ly/hex/download/linux-arm64-deb) | [.deb](https://anoma.ly/hex/download/dev/linux-arm64-deb) |
+| Linux ARM64 (Fedora, openSUSE) | [.rpm](https://anoma.ly/hex/download/linux-arm64-rpm) | [.rpm](https://anoma.ly/hex/download/dev/linux-arm64-rpm) |
 
-- **Microphone** lets Hex record while you dictate.
-- **Accessibility** lets Hex notice its shortcut in every app and paste into the foreground app. Drag the Hex tile into the list. Hex does not need Input Monitoring.
-- **Transcription model** downloads the speech model that runs locally.
+Or install with:
 
-Hex checks for signed updates automatically. Use **Hex > Check for Updates…**
-to check immediately.
+- Homebrew: `brew install --cask anomalyco/tap/hex`
+- AUR: `yay -S hex-bin`
+- install script (Linux): `curl -fsSL https://anoma.ly/hex/install-linux.sh | sh`
+- Nix (Linux): `nix profile add github:anomalyco/hex`
 
-Organizations that manage app versions themselves can turn off in-app updates,
-including manual checks, with the `DisableUpdates` Boolean in the
-`anomaly.hex` preference domain. Deploy it in a configuration profile
-(payload type `anomaly.hex`, key `DisableUpdates`, value `true`), or for a
-single Mac run `defaults write anomaly.hex DisableUpdates -bool true`. On
-Windows, set the DWORD `DisableUpdates` to `1` under
-`HKLM\SOFTWARE\Policies\Anomaly\Hex` (Group Policy) or the same path in HKCU.
-Relaunch Hex to apply it. Model downloads still work. Releases through 2.3.1
-used the `com.kitlangton.hex2` domain; profiles for those keep applying only to them.
+## Command line
 
-**Download blocked?** Each app release on [GitHub Releases](https://github.com/anomalyco/hex/releases)
-has the identical signed files. App releases use `v…` tags (`app-v…` through
-2.3.1); the repository also publishes separate TypeScript SDK releases.
-If an older installation cannot check for updates on your network, install the
-DMG manually over the existing Rust app.
+`hex transcribe meeting.m4a` prints a recording's transcript, whether or not
+the app is running. It reads WAV, AIFF, CAF, FLAC, MP3, Ogg, WebM, and
+MP4/M4A/MOV, including a video's soundtrack. The same `hex` controls the
+running app (`hex status`, `hex dictation`, `hex settings`); see
+[`docs/cli.md`](docs/cli.md).
 
-On managed networks, ask IT to allow `anoma.ly`: Hex downloads and updates
-from the Anomaly release service at `https://anoma.ly/release` (releases up to
-2.3.1 use `https://anoma.ly/hex/files`). Local model setup separately needs `huggingface.co` and its model
-download CDN; optional Voice Commands needs `download.moonshine.ai`. A successful
-app download does not establish that those model hosts are reachable. After
-restoring access, retry model preparation in Settings (or Retry for Commands).
-
-Coming from the original Swift app? Install the new app manually and complete
-setup. Settings and history are not transferred. Quit the old app before
-dictating in the new one so their shortcuts do not compete.
-
-## Dictate Anywhere
-
-Hold **Option**, speak, then release. Hex transcribes and pastes at the current
-focus.
-
-- Double-tap Option to keep recording; press Option again to finish.
-- Press Escape to cancel.
-- Press Option-Shift-V to paste the last completed dictation again.
-
-Settings let you change the shortcut, microphone, language, local model,
-recording behavior, feedback volume, launch-at-login behavior, and Dock
-visibility. Corrections in Modes fix names and preferred spellings before text
-is pasted; modes can also apply optional rewriting and text transformations.
-
-Use **menu bar > Transcription Model** to switch between downloaded models without
-opening Settings. Each model remembers its last selected language and, for
-Whisper, recognition hints. Choose the language in Settings once, then switch
-between combinations such as English with Parakeet and French with Whisper from
-the menu. **Manage Models…** opens the full picker for downloads and language changes.
-
-## Optional OpenCode Features
-
-[OpenCode V2 beta](https://v2.opencode.ai/) (`opencode2`) is optional. Ordinary
-dictation does not require it.
-
-- **Voice Action:** enable it in the Voice Action pane, then hold
-  **Option-Command** and describe what you want. It defaults off, independently
-  of your dictation shortcut. Hex sends
-  that instruction, selected text when Accessibility makes it available, and
-  the foreground application and Brave website hostname. It pastes the result
-  at the current focus.
-- **Post-processing:** enable OpenCode in Modes to rewrite a transcript before
-  paste. Hex sends the transcript, foreground application, and Brave website
-  hostname to the configured model provider. Modes can target applications and
-  websites in Brave Browser.
-
-If OpenCode rewriting fails, Hex keeps the corrected local transcript and still
-runs any selected text transformations. If that transformation stage fails, Hex
-keeps the text from before the stage, not partial transformation results. A
-failed Voice Action pastes nothing.
-
-## Experimental Voice Commands
-
-Voice commands are available on macOS and disabled by default. Enabling them
-starts continuous local command recognition and requires a separate local
-command model; Hex prompts to install it when needed. Dictation remains
-available while command recognition is off or asleep.
-
-The Commands pane lists built-in phrases and filters them by global, application,
-and Brave website context. Advanced users can create
-`~/.config/hex/hex.config.ts` for custom commands and dictation
-transformations, written in TypeScript or JavaScript. Hex runs the config
-itself in an embedded JavaScript engine and reloads it on save; nothing else
-needs installing. Hex provides an Edit Config action and a prompt you can paste
-into a local coding agent, and `hex commands check` reports what the config
-registers or why it fails.
-
-Config scripts get no filesystem, network, or process access: handlers return
-actions (open a URL, path, or app, press keys, type text) that Hex carries out,
-so review agent changes before enabling commands.
-
-To teach a coding agent how to configure personal commands and transformations,
-install the official Hex skill:
+On macOS the CLI is inside the app. Homebrew links it for you; otherwise link
+it somewhere on your `PATH` that you own:
 
 ```sh
-npx skills add anomalyco/hex --skill hex-personal-commands
+ln -s /Applications/Hex.app/Contents/MacOS/hex ~/.local/bin/hex
 ```
 
-The skill targets current Hex: dev builds now, and the next stable release.
-On Hex 2.3.1, install the matching skill with
-`npx skills add anomalyco/hex#app-v2.3.1 --skill hex-personal-commands`, or
-[switch to the dev build](https://github.com/anomalyco/hex#install-hex).
+Linux and Windows installs put `hex` on your `PATH`.
 
-## Read Transcripts From The CLI
+## MCP server
 
-The macOS release binary provides read-only queries while the app runs:
+Hex includes a built-in local Model Context Protocol (MCP) server. `hex mcp`
+speaks MCP over stdio and serves the meetings Hex recorded on this machine,
+read-only. It runs against Hex's local data without launching the app, needs no
+API key, and sends no audio or text anywhere. Its tools are:
 
-```sh
-/Applications/Hex.app/Contents/MacOS/hex history --since 3d --app 'OpenCode Beta' --grep problems --json
-/Applications/Hex.app/Contents/MacOS/hex meetings list --since 7d --json
-/Applications/Hex.app/Contents/MacOS/hex meetings show latest --md
-/Applications/Hex.app/Contents/MacOS/hex meetings search 'release schedule'
+- `list_meetings`: recorded meetings, newest first
+- `search_transcripts`: stemmed, fuzzy, BM25-ranked search over transcripts and notes
+- `get_transcript`: a meeting as You/Them turns, optionally one time range or speaker
+- `get_meeting_notes`: the stored title and summary, when there is one
+- `get_chapters`: the topics a meeting moved through, when it has chapters
+
+Each meeting is also a `hex-meeting://<meeting_id>` resource holding its
+metadata, notes, and transcript as Markdown. Point an MCP client at it:
+
+```json
+{
+  "mcpServers": {
+    "hex": { "command": "hex", "args": ["mcp"] }
+  }
+}
 ```
 
-History supports `--until`, `--limit`, `--raw`, and `--oldest-first`; queries
-respect the saved retention window. Meetings share the read-only MCP query
-layer. No microphone, GUI, model, or app service starts.
-See [flags and the versioned JSON schema](docs/transcript-cli.md).
+The tools share their queries with `hex meetings`; see
+[`docs/transcript-cli.md`](docs/transcript-cli.md) and
+[anoma.ly/hex/mcp](https://anoma.ly/hex/mcp).
 
-## Privacy And Local Data
-
-- Speech transcription and command recognition run locally.
-- Hex does not save dictation audio by default.
-- History retains successfully pasted dictation and Voice Action text
-  for seven days by default, including the local transcript, final text, and
-  limited application and timing metadata. It never stores audio, full browser
-  URLs, or window titles. Every retention choice is capped at 10,000 entries and
-  16 MiB of raw plus final text, with oldest entries evicted first.
-- Use **History > Keep: Off** to stop adding entries, or **Clear all** to remove
-  existing history. Turning retention off does not delete existing entries or
-  disable diagnostic logging.
-- An explicit `HEX_RETAIN_DICTATION_AUDIO` diagnostic setting can retain a
-  bounded number of owner-only WAV files.
-- Local diagnostic logs can contain transcript text, recognized command speech,
-  foreground application names, and Brave URLs. Hex does not upload these logs.
-- OpenCode features send the data described above to your configured model
-  provider.
-- Model installation and software updates require network access.
-
-Review and redact diagnostics before sharing them.
-
-## Troubleshooting
-
-| Symptom | Check |
-| --- | --- |
-| Hex appears to disappear | Open Hex from its menu-bar hexagon. If the status item could not start, Hex keeps its Dock icon visible. |
-| The shortcut does nothing | Open Hex and verify Microphone and Accessibility access. |
-| Recording works but text does not paste | Verify Accessibility access. |
-| Transcription does not start | Confirm that the selected local model is installed. |
-| OpenCode features fail | Verify the separate OpenCode installation and model provider. |
-| Voice commands do not respond | Confirm Commands is enabled and voice control is awake. |
-| Website context does not match | Website-aware modes and commands currently require Brave Browser. |
-
-Permission changes may require quitting and reopening Hex.
-
-Still stuck? [Report a bug](https://github.com/anomalyco/hex/issues/new?template=bug_report.yml)
-with your Hex version, operating system, and steps to reproduce. Review and
-redact any attachments; do not upload private dictation, recordings, or full logs.
-
-Diagnostics are stored at:
-
-- macOS: `~/Library/Application Support/hex/logs/`
-- Windows: `%APPDATA%\hex\logs\`
-- Linux: `~/.local/share/hex/logs/`, or under `XDG_DATA_HOME`
-
-## Windows Beta
-
-The Windows beta runs on Windows 10 and 11, x64 and ARM64. It covers hotkey
-dictation (Hold or Toggle, `Ctrl+Space` by default), Modes, Voice Action,
-History, a tray icon, and signed self-updates. On x64 with a Vulkan graphics
-driver, Parakeet Unified English streams while you speak, so text arrives within
-about 100 ms of release even after minutes of talking; ARM64 transcribes on the
-CPU. Voice commands, meetings, and the local transcription API are not included.
-Download the installer for
-[x64](https://anoma.ly/hex/files/releases/HEX-Setup-2.3.1-x64.exe) or
-[ARM64](https://anoma.ly/hex/files/releases/HEX-Setup-2.3.1-arm64.exe)
-and run it; it installs for your user without administrator rights. It is not
-code-signed yet, so SmartScreen may warn: choose **More info**, then **Run
-anyway**. See the [Windows guide](docs/windows.md) for details or to build from
-source.
-
-## Linux Beta
-
-The Linux beta targets x86_64 Linux on i3/X11 and compatible wlroots Wayland
-compositors. It supports local hotkey dictation, Modes, Voice Action, History,
-the Hex window, and signed updates for direct installs. With a Vulkan graphics driver, dictation
-streams while you speak, as on macOS and Windows. Native Wayland requires
-compositor support for clipboard and layer-shell protocols; paste uses `wtype`
-with the virtual keyboard protocol, or the desktop's RemoteDesktop portal (KDE,
-GNOME).
-Shortcuts come from the desktop's GlobalShortcuts portal, or you bind
-`hex dictation start` / `stop` / `toggle` in your compositor; see the
-[Linux guide](docs/linux.md#shortcuts). Voice commands and meetings are not
-included.
-
-Install the signed release on x86_64 Arch Linux (glibc 2.44 or later) with:
-
-```sh
-curl -fsSL https://anoma.ly/hex/files/install-linux.sh | sh
-```
-
-Until Hex has a stable release on the release service, this installs the
-newest dev build, which keeps updating from the Dev channel
-(`HEX_INSTALL_CHANNEL=stable` or `=dev` picks one explicitly).
-
-From the next release on, Arch users can instead install the AUR package
-`hex-bin` (for example `yay -S hex-bin`), which pacman updates; it is not on the
-AUR yet.
-
-The [Linux installation guide](docs/linux.md) covers inspecting the installer
-first, uninstalling, and building from source. It also describes
-requirements and limitations.
-For Nix/NixOS packaging and per-user autostart, see the [Nix guide](docs/nix.md).
-
-## Testing Builds
-
-Every push to `dev` produces unsigned test builds for macOS, Windows, and
-Linux in the [Test builds](https://github.com/anomalyco/hex/actions/workflows/test-builds.yml)
-workflow. Open the latest green run and download from its summary. The
-[test build guide](docs/test-builds.md) explains how to install and remove each
-one without disturbing an installed Hex.
-
-## Build With Hex
-
-[`@kitlangton/hex`](sdk/typescript/README.md) brings local transcription to your
-own application through Promise and optional Effect APIs. Your app supplies the
-recorded audio; Hex handles model preparation and transcription.
-
-The SDK is published on [npm](https://www.npmjs.com/package/@kitlangton/hex), but
-a bundled native helper is not yet published. You must supply a compatible Hex
-executable. Follow the [SDK guide](sdk/typescript/README.md) for requirements and
-examples.
+More docs are in [`docs/`](docs/README.md).
 
 ## Contributing
 
-Architecture, development commands, active plans, and historical research are
-indexed in [`docs/README.md`](docs/README.md). Start with
-[`CONTRIBUTING.md`](CONTRIBUTING.md) and [`AGENTS.md`](AGENTS.md) before changing
-the native application. Report vulnerabilities through the process in
-[`SECURITY.md`](SECURITY.md).
+We don't take pull requests. [Open an issue](https://github.com/anomalyco/hex/issues)
+describing the bug or idea, and our agents usually turn it around fast.
 
-Hex is available under the [MIT License](LICENSE).
-Vendored icon licenses are listed in [Third-Party Notices](THIRD_PARTY_NOTICES.md).
+MIT licensed.

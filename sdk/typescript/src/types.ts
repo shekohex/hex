@@ -2,16 +2,30 @@ export const MODEL_IDS = [
   "parakeet_unified_en",
   "parakeet_v2",
   "parakeet_v3",
+  "orukeet",
+  "fluid_speech_pro",
   "whisper_large_v3_turbo",
   "qwen3_asr06_b",
+  "qwen3_asr_1_7b",
+  "qwencleo_asr_1_7b",
+  "ivrit_whisper_large_v3_turbo",
   "sense_voice_small",
   "cohere_transcribe",
   "underdog_bark_3_pro",
   "underdog_bark_3_clean",
+  "parakeet_ultra",
+  "nemotron_3_5_asr",
+  "gigaam_v3",
+  "nb_whisper_medium",
+  "kb_whisper_medium",
+  "granite_speech_5",
   "apple_speech",
 ] as const
 
-export type ModelId = typeof MODEL_IDS[number]
+/** A model imported from a file, or found on this computer and used where it is. */
+export type CustomModelId = `custom-${string}`
+
+export type ModelId = typeof MODEL_IDS[number] | CustomModelId
 
 export interface Health {
   readonly version: string
@@ -22,6 +36,11 @@ export interface Capabilities {
   readonly audioFormats: readonly ["audio/wav"]
   readonly partialTranscripts: false
   readonly serviceCapture: boolean
+  /**
+   * Whether `process: "global"` would run on the running app (Labs › Process
+   * API transcripts). Absent from hosts older than this field.
+   */
+  readonly outputProcessing?: boolean
 }
 
 export interface ModelInfo {
@@ -33,6 +52,12 @@ export interface ModelInfo {
   readonly downloadBytes: number | null
   readonly languages: readonly string[]
   readonly supportsLanguageDetection: boolean
+  /**
+   * Where the file is or comes from: `download`, `hex`, `imported`, or
+   * `found: owner/name@abcdef1` (another app's Hugging Face download, used
+   * where it is). `null` from hosts older than this field.
+   */
+  readonly source: string | null
 }
 
 export type ModelProgress =
@@ -62,11 +87,41 @@ export interface TranscriptionRequest extends RequestOptions {
   readonly audio: AudioClip
   readonly model: ModelId
   readonly language?: string
+  /**
+   * Ask the running desktop app for the text after its Global mode's output
+   * processing (Labs › Process API transcripts). Absent, the transcript is
+   * raw as before.
+   */
+  readonly process?: "global"
+  /**
+   * Ask for the speech model's own timings (Labs › Timestamps in API
+   * transcripts). `segment` adds `segments`; `word` adds `segments` and
+   * `words`. `none` and absent ask for none. A model without that level
+   * answers `unsupported-timestamps`, and the timings are never estimated.
+   */
+  readonly timestamps?: "none" | TimestampGranularity
 }
+
+/** One timed span: `text` from `startMs` to `endMs`, from the audio's start. */
+export interface TimedText {
+  readonly text: string
+  readonly startMs: number
+  readonly endMs: number
+}
+
+export type TimestampGranularity = "segment" | "word"
 
 export interface TranscriptionResult {
   readonly transcript: string
   readonly durationMs: number
+  /** Present only when the request asked for `process: "global"`. */
+  readonly processed?: string
+  /** Present only when the request asked for timings. */
+  readonly timestampGranularity?: TimestampGranularity
+  /** Native segments, in order; present with `segment` and `word`. */
+  readonly segments?: readonly TimedText[]
+  /** Native word timings; present with `word` only. */
+  readonly words?: readonly TimedText[]
 }
 
 export interface DictationStartOptions {

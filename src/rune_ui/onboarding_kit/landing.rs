@@ -1,11 +1,13 @@
 //! Shared typography, motion transitions, and the `"Hex is ready"` finale.
 
-use rune::{Beat, El, Sequence, Spring, SpringPair, TextStyle, Transition, col, el, row, text};
+use rune::{El, Spring, SpringPair, TextStyle, Transition, col, el, row, text};
 use rune_kit::{Button, ButtonVariant};
+
+use crate::desktop::i18n::tr;
 
 use super::super::controls::{KeySize, Paint, PushSize, key_tray, keycap};
 use super::fixture::Language;
-use super::hex_meter::hex_meter;
+use super::hex_meter::{hex_logo, hex_meter};
 use super::pill::{FLY, PILL};
 
 /// One display heading style across every onboarding step (`26 pt`, softened
@@ -23,55 +25,67 @@ pub(crate) const LEAD: TextStyle = TextStyle::new(15.0, 410.0).lh(22.0);
 
 /// Product UI spring: `0.30 s`, zero bounce.
 pub(crate) const UI_SPRING: Spring = Spring::new(0.30, 0.0);
-const EXIT_SPRING: Spring = Spring::new(0.11, 0.0);
-const STEP_IN_BEATS: &[Beat] = &[
-    Beat::new(0.0).opacity(0.0).scale(0.985),
-    Beat::new(0.07).opacity(0.0).scale(0.985),
-    Beat::new(0.32)
-        .opacity(1.0)
-        .scale(1.0)
-        .easing(rune::Easing::EASE_OUT),
-];
+const EXIT_SPRING: Spring = Spring::new(0.25, 0.0);
 
-/// Calm entrance/exit (`scale 0.97`, zero bounce, faster exit so outgoing
-/// elements clear before incoming ones settle).
+/// The story's live motion controls. The real first run uses the same defaults.
+#[derive(Clone, Copy)]
+pub(crate) struct Motion {
+    pub enter: f32,
+    pub exit: f32,
+    pub travel: f32,
+    pub stagger: f32,
+    pub keyboard: f32,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self {
+            enter: 0.34,
+            exit: 0.26,
+            travel: 8.0,
+            stagger: 0.05,
+            keyboard: 0.65,
+        }
+    }
+}
+
+impl Motion {
+    pub fn roll(self, distance: f32) -> Transition {
+        let fade = |y| Transition::offset(0.0, y).combined(Transition::opacity());
+        Transition::asymmetric(fade(distance), fade(-distance)).springs(SpringPair::new(
+            Spring::new(self.enter, 0.0),
+            Spring::new(self.exit, 0.0),
+        ))
+    }
+
+    pub fn heading(self, child: El) -> El {
+        child.transition(self.roll(self.travel))
+    }
+
+    pub fn staggered(self, child: El, rank: f32, distance: f32) -> El {
+        child
+            .transition(self.roll(distance))
+            .enter_delay(rank * self.stagger)
+    }
+
+    /// One critically damped progress value for a clock-driven pose.
+    pub fn keyboard_progress(self, elapsed: f64) -> f32 {
+        Spring::new(self.keyboard, 0.0)
+            .sample(0.0, 0.0, 1.0, elapsed.max(0.0) as f32)
+            .0
+    }
+}
+
+/// Whole-state replacement in place, with a slightly shorter exit.
 pub(crate) fn arrives() -> Transition {
     Transition::scale(0.97)
         .combined(Transition::opacity())
         .springs(SpringPair::new(UI_SPRING, EXIT_SPRING))
 }
 
-/// Directional vertical replacement for step headings: outgoing lifts `-6 pt`
-/// and clears in `0.11 s` before incoming rises `+8 pt`, preventing ghosted
-/// double-exposure titles.
+/// Incoming words rise as outgoing words lift away, on one presence spring.
 pub(crate) fn step_replace() -> Transition {
-    let enter = Transition::offset(0.0, 8.0).combined(Transition::opacity());
-    let exit = Transition::offset(0.0, -6.0).combined(Transition::opacity());
-    Transition::asymmetric(enter, exit).springs(SpringPair::new(UI_SPRING, EXIT_SPRING))
-}
-
-/// Applies [`step_replace`] plus a brief `70 ms` hold so the outgoing heading
-/// clears before the incoming text reaches contrast.
-pub(crate) fn clean_heading(el: El) -> El {
-    el.transition(step_replace())
-        .sequence(Sequence::new(STEP_IN_BEATS))
-}
-
-const STAGGER_BEATS: &[Beat] = &[
-    Beat::new(0.0).opacity(0.0).scale(0.975),
-    Beat::new(0.32)
-        .opacity(1.0)
-        .scale(1.0)
-        .easing(rune::Easing::EASE_OUT),
-];
-
-/// Staggers a child's entrance by `delay_secs` (`0.32 s` settle, no bounce).
-pub(crate) fn staggered(child: El, delay_secs: f64, y_offset: f32) -> El {
-    child
-        .sequence(Sequence::new(STAGGER_BEATS).delay(delay_secs))
-        .transition(
-            Transition::offset(0.0, y_offset).springs(SpringPair::new(UI_SPRING, EXIT_SPRING)),
-        )
+    Motion::default().roll(Motion::default().travel)
 }
 
 /// A heading and the line under it, centred on the column spine.
@@ -130,56 +144,148 @@ pub(crate) fn keys(p: Paint, key: &str, caps: &[String], down: bool) -> El {
     )
 }
 
-/// Final `"Hex is ready"` landing: the thin single-hexagon mark arrives from
-/// the top pill, followed by staggered copy and a quiet macOS menu-bar preview
-/// showing where Hex lives.
-pub(crate) fn ready(p: Paint, caps: &[String], matched: Option<&str>) -> El {
-    let mark = hex_meter(p, "meter", 64.0, 1.0, 1.0);
+/// Where Hex lives once onboarding closes, under `"Hex is ready"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Home {
+    MenuBar,
+    Tray,
+    Launcher,
+}
+
+impl Home {
+    fn copy(self) -> &'static str {
+        match self {
+            Self::MenuBar => tr("Lives quietly in your menu bar"),
+            Self::Tray => tr("Lives quietly in your system tray"),
+            Self::Launcher => tr("Open it again from your app launcher"),
+        }
+    }
+
+    /// The launch-at-login ask's question: the Mac's own words on a Mac, and
+    /// the computer's elsewhere.
+    pub(super) fn ask_question(self) -> &'static str {
+        match self {
+            Self::MenuBar => tr("Open Hex when your Mac starts?"),
+            Self::Tray | Self::Launcher => tr("Open Hex when your computer starts?"),
+        }
+    }
+
+    /// The ask once the login item is on.
+    pub(super) fn ask_started(self) -> &'static str {
+        match self {
+            Self::MenuBar => tr("Hex opens when your Mac starts."),
+            Self::Tray | Self::Launcher => tr("Hex opens when your computer starts."),
+        }
+    }
+
+    /// The ask's line under the button: tiny, and asleep where Hex lives.
+    pub(super) fn ask_nap(self, toggle: bool) -> &'static str {
+        match (self, toggle) {
+            (Self::MenuBar, true) => {
+                tr("It's tiny. It naps in your menu bar until you tap the key.")
+            }
+            (Self::MenuBar, false) => {
+                tr("It's tiny. It naps in your menu bar until you hold the key.")
+            }
+            (Self::Tray, true) => {
+                tr("It's tiny. It naps in your system tray until you tap the key.")
+            }
+            (Self::Tray, false) => {
+                tr("It's tiny. It naps in your system tray until you hold the key.")
+            }
+            (Self::Launcher, true) => {
+                tr("It's tiny. It naps in the background until you tap the key.")
+            }
+            (Self::Launcher, false) => {
+                tr("It's tiny. It naps in the background until you hold the key.")
+            }
+        }
+    }
+}
+
+/// Final `"Hex is ready"` landing: the Hex logo builds outside in (its
+/// outline arriving from the top pill when `matched`), followed by
+/// staggered copy and where Hex lives. `age`: seconds since the page
+/// appeared; `toggle`: the shortcut taps to start rather than holds.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn ready(
+    p: Paint,
+    caps: &[String],
+    toggle: bool,
+    matched: Option<&str>,
+    age: f64,
+    reduced: bool,
+    motion: Motion,
+    home: Home,
+) -> El {
+    let mark = hex_logo(p, "meter", 64.0, age, reduced, matched.is_some());
     let mark = match matched {
         Some(id) => el().key(id).matched(id).motion(FLY).child(mark),
-        None => staggered(mark.key("mark"), 0.0, 8.0),
+        None => motion.staggered(mark.key("mark"), 0.0, 8.0),
     };
     col()
         .key("ready")
         .gap(24.0)
         .items_center()
         .child(mark)
-        .child(staggered(
-            col()
-                .key("ready-copy")
-                .gap(10.0)
-                .items_center()
-                .child(
-                    text("Hex is ready")
-                        .key("title")
-                        .font(title_font(p))
-                        .color(p.text()),
-                )
-                .child(hold_anywhere(p, caps)),
-            0.08,
-            8.0,
-        ))
-        .child(staggered(menubar_hint(p), 0.18, 10.0))
+        .child(
+            motion.staggered(
+                col()
+                    .key("ready-copy")
+                    .gap(10.0)
+                    .items_center()
+                    .child(
+                        text(tr("Hex is ready"))
+                            .key("title")
+                            .font(title_font(p))
+                            .color(p.text()),
+                    )
+                    .child(hold_anywhere(p, caps, toggle)),
+                1.0,
+                8.0,
+            ),
+        )
+        .child(motion.staggered(menubar_hint(p, home), 2.0, 8.0))
 }
 
-/// `"Hold [⌥] anywhere, then talk."`
-pub(crate) fn hold_anywhere(p: Paint, caps: &[String]) -> El {
+/// `"Hold [⌥] anywhere, then talk."`, or `"Tap"` when the shortcut taps.
+pub(crate) fn hold_anywhere(p: Paint, caps: &[String], toggle: bool) -> El {
+    let sentence = if toggle {
+        tr("Tap {keys} anywhere, then talk.")
+    } else {
+        tr("Hold {keys} anywhere, then talk.")
+    };
     row()
         .key("hold-anywhere")
         .gap(8.0)
         .center_y()
-        .child(text("Hold").key("hold").font(LEAD).color(p.muted()))
-        .child(keys(p, "keys", caps, false))
-        .child(
-            text("anywhere, then talk.")
-                .key("anywhere")
-                .font(LEAD)
-                .color(p.muted()),
-        )
+        .children(around_keys(
+            sentence,
+            keys(p, "keys", caps, false),
+            |words| text(words).font(LEAD).color(p.muted()),
+        ))
 }
 
-/// Quiet capsule previewing the single-hexagon icon in the macOS menu bar.
-fn menubar_hint(p: Paint) -> El {
+/// A translated sentence with the shortcut's keycap `tray` where its
+/// `{keys}` is, so each language puts the keys where its grammar wants
+/// them: the words before (`"before"`), the tray, and the words after
+/// (`"after"`), each side left out when the sentence has none.
+pub(crate) fn around_keys(sentence: &str, tray: El, words: impl Fn(&str) -> El) -> Vec<El> {
+    let (before, after) = sentence.split_once("{keys}").unwrap_or((sentence, ""));
+    let side = |copy: &str, key: &str| {
+        let copy = copy.trim();
+        (!copy.is_empty()).then(|| words(copy).key(key))
+    };
+    side(before, "before")
+        .into_iter()
+        .chain(Some(tray))
+        .chain(side(after, "after"))
+        .collect()
+}
+
+/// Quiet capsule previewing the single-hexagon icon where Hex lives: the
+/// macOS menu bar, the Windows tray, or the Linux app launcher.
+fn menubar_hint(p: Paint, home: Home) -> El {
     let k = p.k;
     let strip = row()
         .key("menubar-pill")
@@ -193,7 +299,7 @@ fn menubar_hint(p: Paint) -> El {
         .child(hex_meter(p, "menubar-hex", 14.0, 1.0, 1.0))
         .child(el().key("sep").size(p.hair, 12.0).fill(k.c.border_base))
         .child(
-            text("Lives quietly in your menu bar")
+            text(home.copy())
                 .key("menubar-copy")
                 .font(k.ty.small)
                 .color(p.muted()),

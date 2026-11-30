@@ -393,6 +393,7 @@ fn decide_with(
         candidates,
         now_ms,
         url: url.map(str::to_owned),
+        terminal: None,
         sessions_error: error.clone(),
     };
     let smart = smart::decide(&evidence, Policy::Weigh);
@@ -565,8 +566,10 @@ fn settled_why(judgement: &Judgement) -> Option<String> {
             Basis::Chosen => "chosen",
             Basis::Recorded => "recorded destination",
             Basis::Clue(Source::Named) => "named at the start",
+            Basis::Clue(Source::Signed) => "page names its session",
             Basis::Clue(Source::Rule) => "routing.sites rule",
             Basis::Clue(Source::AppRule) => "routing.apps rule",
+            Basis::Clue(Source::TerminalRule) => "routing.terminals rule",
             Basis::Clue(Source::DevBuild) => "dev build's checkout",
             Basis::Clue(Source::Page) => "signed page",
             Basis::Clue(Source::Port) => "localhost port",
@@ -920,8 +923,7 @@ fn deliver_with(
     let (counted, offer_rule) = found
         .as_ref()
         .and_then(|(_, saved)| saved.directory_of(to))
-        .and_then(|dir| policy::rule_folder_of(&dir))
-        .map(|folder| policy::learn_pick(present(&item.url), item.app_id(), &folder))
+        .map(|_| policy::learn_pick(present(&item.url), None, item.app_id(), to))
         .unwrap_or_default();
     origin.learned = counted;
     let sent = match posted {
@@ -954,7 +956,7 @@ fn prompt_text(item: &Item) -> String {
         return item.text.trim().to_owned();
     }
     let mut head = match item.kind() {
-        "capture" => "[scrawl capture".to_owned(),
+        "capture" => "[hex-annotate capture".to_owned(),
         _ => "[voice via Hex".to_owned(),
     };
     if let Some(app) = item.app_name() {
@@ -1117,7 +1119,7 @@ pub fn eval(since: Duration, limit: usize, lines: bool, screen: bool) -> Result<
         .with_context(|| format!("couldn't read {}", captures.display()))?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e == "scrawl") && p.join(super::RECORD).is_file())
+        .filter(|p| crate::bundle::manifest_name(p).is_some() && p.join(super::RECORD).is_file())
         .filter_map(|p| {
             let (_, bundle) = crate::bundle::load_bundle(&p).ok()?;
             (bundle.created_at_ms >= cutoff).then_some((bundle.created_at_ms, p))
@@ -1324,7 +1326,7 @@ fn sweep(samples: &[Sample], thresholds: &Thresholds) -> String {
         (
             "confidence",
             thresholds.send,
-            &[0.6, 0.7, 0.8, 0.85, 0.9, 0.95],
+            &[0.6, 0.7, 0.8, 0.85, 0.88, 0.9, 0.95],
         ),
         ("margin", thresholds.margin, &[0.0, 0.1, 0.2, 0.3, 0.4, 0.5]),
     ];
@@ -1578,6 +1580,7 @@ fn short(dir: &std::path::Path) -> String {
         .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
         .trim_start_matches("scrawl-")
         .trim_end_matches(".scrawl")
+        .trim_end_matches(".hexannotation")
         .to_owned()
 }
 
@@ -1617,8 +1620,12 @@ fn report(
         jev::cost(tokens)
     );
     println!(
-        "Thresholds: send ≥ {} with margin ≥ {}, offer ≥ {} (HOME instead when fits < {}), low below that",
-        thresholds.send, thresholds.margin, thresholds.offer, thresholds.no_fit
+        "Thresholds: send ≥ {} with margin ≥ {} and fits ≥ {}, offer ≥ {} (HOME instead when fits < {}), low below that",
+        thresholds.send,
+        thresholds.margin,
+        thresholds.send_fits,
+        thresholds.offer,
+        thresholds.no_fit
     );
     let right = |o: &Outcome, truth: &str| o.pick.as_deref() == Some(truth);
     let top = results.iter().filter(|(c, o)| right(o, &c.truth)).count();
@@ -1742,7 +1749,7 @@ mod tests {
     fn no_port(_: &crate::routing::WebUrl) -> Option<u16> {
         None
     }
-    fn no_terminal(_: &str) -> Option<(PathBuf, String)> {
+    fn no_terminal(_: &str, _: Option<i32>) -> Option<look::Pane> {
         None
     }
     fn nothing() -> Vec<(String, PathBuf)> {
@@ -1791,6 +1798,7 @@ mod tests {
             tab: |_, _| None,
             own_port: no_port,
             terminal: no_terminal,
+            terminals: nothing,
             servers: nothing,
             sites: nothing,
             apps: nothing,
@@ -1876,7 +1884,7 @@ mod tests {
         assert_eq!(out["decision"], "send", "{out}");
         let asked = ASKED.with(|a| a.borrow().clone()).unwrap();
         let screen = &asked["state"]["screen"];
-        assert_eq!(screen["windows"][1]["app"], "Chat");
+        assert_eq!(screen["nearby_windows"][1]["app"], "Chat");
         assert_eq!(screen["focused"]["value_excerpt"], "the margin is");
         assert!(screen["visible_text"].as_str().unwrap().chars().count() <= 1501);
         assert_eq!(screen["opencode_tab"], "HEX");
@@ -1999,13 +2007,13 @@ mod tests {
         // ses_old isn't among the recent sessions; pinning reads it anyway.
         let out = run(json!({"item": {"text": "x"}, "pinned": ["ses_old"]}), sure);
         let asked = ASKED.with(|a| a.borrow().clone()).unwrap();
-        let titles: Vec<&str> = asked["state"]["targets"]
+        let targets: Vec<&str> = asked["state"]["targets"]
             .as_object()
             .unwrap()
             .values()
-            .map(|t| t["title"].as_str().unwrap())
+            .map(|t| t.as_str().unwrap())
             .collect();
-        assert!(titles.contains(&"OLD"), "{titles:?}");
+        assert!(targets.iter().any(|t| t.starts_with("OLD ")), "{targets:?}");
         assert_eq!(out["target"]["id"], "ses_hex", "Jev still decides");
     }
 

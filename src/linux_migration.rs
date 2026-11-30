@@ -8,7 +8,7 @@ use color_eyre::eyre::{Result, WrapErr};
 use serde::{Deserialize, Serialize};
 
 use crate::app_settings::{AppSettings, HotkeyBinding};
-use crate::linux_input::LinuxHotkey;
+use crate::linux::input::LinuxHotkey;
 
 #[derive(Deserialize, Serialize)]
 #[serde(default)]
@@ -19,7 +19,7 @@ struct LegacySettings {
     /// Files that predate this preference always pasted with Ctrl-Shift-V.
     paste_with_shift: bool,
     sound_effect_volume: f32,
-    transcription: crate::transcription_models::TranscriptionSelection,
+    transcription: crate::transcription::models::TranscriptionSelection,
     release_microphone_while_idle: bool,
     pause_media_while_recording: bool,
     cloud_transcription: Option<crate::cloud::TranscriptionSettings>,
@@ -38,7 +38,7 @@ impl Default for LegacySettings {
             pause_media_while_recording: false,
             cloud_transcription: None,
             processing: Default::default(),
-            transcription: crate::transcription_models::TranscriptionSelection::default(),
+            transcription: crate::transcription::models::TranscriptionSelection::default(),
         }
     }
 }
@@ -101,7 +101,7 @@ pub(crate) fn initial_settings(bytes: &[u8]) -> Result<AppSettings> {
             "Sound volume must be between zero and one"
         ));
     }
-    crate::transcription_models::validate(&legacy.transcription)?;
+    crate::transcription::models::validate(&legacy.transcription)?;
     let mut settings = AppSettings::default();
     legacy.apply_to(&mut settings);
     settings.validate_providers()?;
@@ -205,7 +205,7 @@ mod tests {
         .unwrap();
         let path = directory.join("settings.json");
 
-        crate::app_settings::migrate_legacy_settings(&path).unwrap();
+        crate::app_settings::AppSettings::load_from(&path).unwrap();
 
         assert!(!directory.join("linux-settings.json").exists());
         assert!(directory.join("linux-settings.json.migrated").is_file());
@@ -226,7 +226,7 @@ mod tests {
 
         // A second launch reads settings.json and leaves the backup alone.
         fs::write(directory.join("linux-settings.json"), b"{}").unwrap();
-        crate::app_settings::migrate_legacy_settings(&path).unwrap();
+        crate::app_settings::AppSettings::load_from(&path).unwrap();
         assert!(directory.join("linux-settings.json").is_file());
         let _ = fs::remove_dir_all(directory);
     }
@@ -236,11 +236,11 @@ mod tests {
         let directory = scratch_directory("streaming");
         fs::write(directory.join("linux-settings.json"), br#"{"transcription": {"model": "parakeet_v3", "language": "en", "recognition_hints": ""}}"#).unwrap();
         let path = directory.join("settings.json");
-        crate::app_settings::migrate_legacy_settings(&path).unwrap();
+        crate::app_settings::AppSettings::load_from(&path).unwrap();
         let settings = AppSettings::load_from(&path).unwrap();
-        use crate::transcription_models::{TranscriptionModelId, definition, is_installed};
+        use crate::transcription::models::{TranscriptionModelId, definition, is_installed};
         let expected = if is_installed(
-            definition(TranscriptionModelId::ParakeetUnifiedEnglish),
+            &definition(TranscriptionModelId::ParakeetUnifiedEnglish),
             "en",
         ) {
             TranscriptionModelId::ParakeetUnifiedEnglish
@@ -260,7 +260,7 @@ mod tests {
         assert!(settings.paste_with_shift);
         assert_eq!(
             settings.transcription,
-            crate::transcription_models::TranscriptionSelection::default()
+            crate::transcription::models::TranscriptionSelection::default()
         );
         assert!(!migrated(r#"{"paste_with_shift":false}"#).paste_with_shift);
     }

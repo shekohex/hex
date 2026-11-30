@@ -8,8 +8,8 @@ use atspi::zbus::{Connection, Proxy};
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use futures_util::StreamExt;
 
-use crate::linux_input::LinuxHotkey;
-use crate::linux_input::{Dispatcher, HotkeyOptions, HotkeyStatus, Input, Shortcut};
+use crate::linux::input::LinuxHotkey;
+use crate::linux::input::{Dispatcher, HotkeyOptions, HotkeyStatus, Input, Shortcut};
 
 const BUS: &str = "dev.hex.Gnome";
 const PATH: &str = "/dev/hex/Gnome";
@@ -25,7 +25,7 @@ struct Client {
 }
 
 pub fn is_gnome() -> bool {
-    crate::linux_session::LinuxSession::detect().is_wayland()
+    crate::linux::session::LinuxSession::detect().is_wayland()
         && desktop_is_gnome(&std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default())
 }
 
@@ -65,6 +65,27 @@ impl Client {
     async fn proxy(&self) -> Result<Proxy<'_>> {
         Ok(Proxy::new(&self.connection, BUS, PATH, INTERFACE).await?)
     }
+}
+
+pub fn extension_active() -> bool {
+    CLIENT
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .is_some()
+}
+
+pub fn extension_available() -> bool {
+    is_gnome()
+        && crate::cloud::run_cancellable(
+            &AtomicBool::new(false),
+            Duration::from_millis(400),
+            async {
+                let connection = Connection::session().await?;
+                let proxy = atspi::zbus::fdo::DBusProxy::new(&connection).await?;
+                Ok(proxy.name_has_owner(BUS.try_into()?).await?)
+            },
+        )
+        .unwrap_or(false)
 }
 
 pub fn focused_window() -> Result<(String, String)> {
@@ -166,18 +187,18 @@ pub fn run(
         }
         let _clear_client = ClearClient;
         let paste_last = options.paste_last.as_ref().map(accelerator).transpose()?.unwrap_or_default();
-        let voice_action = options.voice_action.as_ref().map(accelerator).transpose()?.unwrap_or_default();
+        let voice_action = "";
         let extras_bound = matches!(tokio::time::timeout(Duration::from_secs(1), proxy.call::<_, _, ()>("BindShortcuts", &(lease, &paste_last, &voice_action))).await, Ok(Ok(())));
         if !extras_bound && (!paste_last.is_empty() || !voice_action.is_empty()) {
             tracing::warn!("Additional GNOME shortcuts unavailable; reload the Hex extension or use hex paste-last / hex voice-action");
         }
-        let mut granted = vec![crate::desktop_host::DesktopGrantedShortcut { name: "Dictation".into(), trigger: Some(binding.label()) }];
-        for (name, binding) in [("Paste last dictation", &options.paste_last), ("Voice Action", &options.voice_action)] {
+        let mut granted = vec![crate::desktop::host::DesktopGrantedShortcut { name: "Dictation".into(), trigger: Some(binding.label()), unconfirmed: false }];
+        for (name, binding) in [("Paste last dictation", &options.paste_last)] {
             if let Some(binding) = binding {
-                granted.push(crate::desktop_host::DesktopGrantedShortcut { name: name.into(), trigger: extras_bound.then(|| binding.label()) });
+                granted.push(crate::desktop::host::DesktopGrantedShortcut { name: name.into(), trigger: extras_bound.then(|| binding.label()), unconfirmed: false });
             }
         }
-        status.set_shortcuts(crate::desktop_host::DesktopShortcuts::Portal(granted));
+        status.set_shortcuts(crate::desktop::host::DesktopShortcuts::Portal(granted));
         started.store(true, Ordering::Release);
         let _ = ready.try_send(Ok(()));
 
@@ -201,12 +222,12 @@ pub fn run(
                 }
                 if desired != displayed || last_update.elapsed() >= Duration::from_secs(1) {
                     let available: bool = tokio::time::timeout(Duration::from_secs(1), proxy.call("SetState", &(lease, u32::from(desired)))).await??;
-                    status.update_escape_availability(available);
+                    let _ = available;
                     displayed = desired;
                     last_update = Instant::now();
                 }
                 if transcript_supported && last_transcript_update.elapsed() >= Duration::from_millis(100) {
-                    let transcript = crate::linux_rune_hud::live_transcript();
+                    let transcript = crate::linux::rune_hud::live_transcript();
                     if transcript != displayed_transcript {
                         match tokio::time::timeout(Duration::from_millis(200), proxy.call::<_, _, ()>("SetTranscript", &(lease, &transcript))).await {
                             Ok(Ok(())) => displayed_transcript = transcript,
@@ -229,13 +250,13 @@ pub fn run(
                     message = named_shortcuts.next() => {
                         let message = message.ok_or_else(|| eyre!("GNOME named shortcut stream closed"))?;
                         let (session, name, pressed): (u32, String, bool) = message.body().deserialize()?;
-                        let shortcut = match name.as_str() { "paste-last" => Some(Shortcut::PasteLast), "voice-action" => Some(Shortcut::VoiceAction), _ => None };
+                        let shortcut = match name.as_str() { "paste-last" => Some(Shortcut::PasteLast), _ => None };
                         shortcut.filter(|_| session == lease).map(|shortcut| if pressed { Input::Pressed(shortcut) } else { Input::Released(shortcut) })
                     }
                     message = cancellations.next() => {
                         let message = message.ok_or_else(|| eyre!("GNOME cancellation stream closed"))?;
                         let (session,): (u32,) = message.body().deserialize()?;
-                        if session == lease { Some(Input::Escape) } else { None }
+                        if session == lease { Some(Input::CancelOutput) } else { None }
                     }
                     _ = tokio::time::sleep(Duration::from_millis(20)) => None,
                 };

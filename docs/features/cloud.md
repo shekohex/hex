@@ -288,7 +288,7 @@ The old branch `feat/linux-cloud-pipelines` at `557595a` remains reference-only.
 `feat/linux-cloud-latest` started at `00f670a` and now merges fork `main`
 `385bb16`.
 Shared `settings.json`, Rune UI, local streaming engine, portal/CLI shortcuts,
-Voice Action, transformations, and retained History remain upstream-owned.
+Rewrite by voice, transformations, and retained History remain upstream-owned.
 Provider processing modes replace their own Global mode, without layering.
 When provider processing is configured, it owns corrections and cleanup; the
 current Modes pane still selects the final TypeScript/built-in transformation
@@ -319,9 +319,9 @@ discards that generation before admitting a newer press's open.
 `audio::tests::idle_release_serializes_cold_opens_and_discards_the_cancelled_generation`
 uses channel-backed inputs without opening a microphone.
 
-Accepted output keeps Escape registered on X11 and portal backends, not only
-GNOME. The input reducer stays idle/idempotent; the dispatcher routes that
-explicit cancellation to the newest unfinished output. Explicit retry also
+Accepted output remains cancellable through `hex dictation cancel`. Escape is
+also available on the GNOME extension and on idle X11 while output is pending.
+The dispatcher routes cancellation to the newest unfinished output. Explicit retry also
 resets local textarea edits without changing the retained raw transcript.
 
 ## Latest-main integration (October 29, 2026)
@@ -342,10 +342,9 @@ Upstream microphone routing/backoff and capture-idle guards are retained. The
 fork's cancelled-cold-open serialization and no-audio watchdog remain because
 upstream closing still abandons an in-flight open. The fork's owned MPRIS pause
 still precedes a Bluetooth cold open and lasts through pending provider output;
-upstream's double-tap mute grace is adopted but does not replace track/process
-ownership checks. The Speech model Language row shows the cloud language without opening the local
-model selector; edit it in Cloud providers. Linux Modes remain visible, including final transformations,
-without the new upstream `modes` experiment requirement.
+the shared audio-control worker restores the media players it paused. The Speech model Language row shows the cloud language without opening the local
+model selector; edit it in Cloud providers. Select final transformations in
+Output or the upstream Modes editor.
 
 Linux keeps `voice-control` as its existing data directory (including Home
 Manager's service environment and CLI discovery), rather than orphaning provider

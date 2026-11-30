@@ -771,7 +771,7 @@ pub fn summary_markdown_with(
         }
     }
     let mut out = format!(
-        "[scrawl {} · {target} · {}]\n",
+        "[hex-annotate {} · {target} · {}]\n",
         format_clock(bundle.duration_ms),
         bundle_dir.display()
     );
@@ -787,9 +787,19 @@ pub fn summary_markdown_with(
         }
         out.push('\n');
     }
-    if !bundle.keyframes.is_empty() {
+    if let Some(reason) = &bundle.no_screen {
+        out.push_str(&format!(
+            "No screen: {reason}. Only the voice and marks were captured.\n"
+        ));
+    } else if !bundle.keyframes.is_empty() {
         out.push_str(LOOK_AT_IMAGES);
         out.push('\n');
+    }
+    if let Some(at) = bundle.audio_stopped_at_ms {
+        out.push_str(&format!(
+            "Audio stopped at {}; the rest of this capture has no audio.\n",
+            format_length(at)
+        ));
     }
     // The screen at the start and the app's own values, on one line.
     let start_screen = bundle.screen_at(0);
@@ -2095,6 +2105,7 @@ mod tests {
             video: None,
             video_offset_ms: 0,
             audio: None,
+            audio_stopped_at_ms: None,
             source: None,
             device: None,
             context: Default::default(),
@@ -2103,7 +2114,10 @@ mod tests {
             windows: Vec::new(),
             cursor: Vec::new(),
             autocrop: None,
+            clean_frames: None,
             destination: None,
+            no_screen: None,
+            extra: Default::default(),
         };
         let tl = timeline(&bundle).join("\n");
         assert!(tl.find("0:03 “").unwrap() < tl.find("0:04 · pressed").unwrap());
@@ -2111,7 +2125,7 @@ mod tests {
         assert!(tl.contains("— frame #1"));
 
         let summary = summary_markdown(&bundle, std::path::Path::new("/recordings/test"));
-        assert!(summary.starts_with("[scrawl 0:14 · App “Window” · /recordings/test]"));
+        assert!(summary.starts_with("[hex-annotate 0:14 · App “Window” · /recordings/test]"));
         assert!(summary.contains("Note: Simplify it."));
         assert!(summary.contains("- #1 (0:05) “This row is too dense.”"));
         assert!(!summary.contains("No transcript"));
@@ -2126,6 +2140,14 @@ mod tests {
         let summary = summary_markdown(&silent, std::path::Path::new("/recordings/test"));
         assert!(summary.contains("No transcript: "));
         assert!(summary.contains("(en_US) was still downloading. The audio is saved"));
+
+        // No screen recorded: the summary says why and asks for no images.
+        let mut blind = bundle.clone();
+        blind.keyframes.clear();
+        blind.no_screen = Some("Screen Recording is off for Hex".into());
+        let summary = summary_markdown(&blind, std::path::Path::new("/recordings/test"));
+        assert!(summary.contains("No screen: Screen Recording is off for Hex."));
+        assert!(!summary.contains(LOOK_AT_IMAGES));
 
         // A phone bundle: device header, a flagged keyframe, and app events under the keyframe
         // that was on screen when they happened.
@@ -2181,7 +2203,7 @@ mod tests {
         assert_eq!(
             summary,
             format!(
-                "[scrawl 0:14 · iPhone · dev.example.App (42) · /recordings/phone]\n\
+                "[hex-annotate 0:14 · iPhone · dev.example.App (42) · /recordings/phone]\n\
                  {LOOK_AT_IMAGES}\n\
                  \x20 · 0:01 app: launched\n\
                  - #1 (0:05) “This row is too dense.”\n\
@@ -2222,6 +2244,35 @@ mod tests {
         let summary_with_action =
             summary_markdown(&phone, std::path::Path::new("/recordings/phone"));
         assert!(summary_with_action.contains("- #3 (0:11) [swiped up] “And then I scroll up.”"));
+    }
+
+    #[test]
+    fn summary_says_where_a_captures_audio_stopped() {
+        let mut bundle: ScrawlBundle = serde_json::from_value(serde_json::json!({
+            "version": 1, "id": "t", "createdAtMs": 0, "durationMs": 28_800_000,
+            "target": {"mode": "display", "displayId": 0,
+                "frame": {"x": 0.0, "y": 0.0, "width": 2560.0, "height": 1440.0, "scale": 2.0}},
+            "transcript": {"source": "test", "text": "", "segments": []},
+            "strokes": [], "marks": [], "events": [], "keyframes": [], "contactSheet": "c.png",
+            "audio": "audio.wav", "audioStoppedAtMs": 28_800_000
+        }))
+        .unwrap();
+        let summary = summary_markdown(&bundle, std::path::Path::new("/recordings/long"));
+        assert!(
+            summary.contains("Audio stopped at 8:00:00; the rest of this capture has no audio."),
+            "summary: {summary}"
+        );
+        bundle.audio_stopped_at_ms = None;
+        let summary = summary_markdown(&bundle, std::path::Path::new("/recordings/long"));
+        assert!(!summary.contains("Audio stopped"));
+
+        // A minute-long one keeps the shorter clock.
+        bundle.audio_stopped_at_ms = Some(754_000);
+        let summary = summary_markdown(&bundle, std::path::Path::new("/recordings/long"));
+        assert!(
+            summary.contains("Audio stopped at 12:34;"),
+            "summary: {summary}"
+        );
     }
 
     #[test]
@@ -2304,7 +2355,7 @@ mod tests {
         assert_eq!(
             summary,
             format!(
-                "[scrawl 0:25 · iPhone · OpenCode 1.4 (354) · /recordings/phone]\n\
+                "[hex-annotate 0:25 · iPhone · OpenCode 1.4 (354) · /recordings/phone]\n\
                  {LOOK_AT_IMAGES}\n\
                  Screen: Sessions · server: studio · session: {session}\n\
                  - #1 (0:01) “So here.”\n\
@@ -2322,7 +2373,7 @@ mod tests {
         bundle.device.as_mut().unwrap().app_short_version = None;
         let summary = summary_markdown(&bundle, std::path::Path::new("/recordings/phone"));
         assert!(summary.starts_with(&format!(
-            "[scrawl 0:25 · iPhone · OpenCode (354) · /recordings/phone]\n{LOOK_AT_IMAGES}\n- #1 (0:01) “So here.”\n"
+            "[hex-annotate 0:25 · iPhone · OpenCode (354) · /recordings/phone]\n{LOOK_AT_IMAGES}\n- #1 (0:01) “So here.”\n"
         )));
     }
 }

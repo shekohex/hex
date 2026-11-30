@@ -10,10 +10,10 @@ use color_eyre::eyre::eyre;
 
 use super::{HostState, ServiceView};
 use crate::app_settings::{AppSettings, HotkeyBinding};
-use crate::desktop_i18n::tr;
-use crate::linux_app::HostHandle;
-pub(super) use crate::linux_app::{HostRequest as Request, ShortcutTarget};
-use crate::linux_input::LinuxHotkey;
+use crate::desktop::i18n::tr;
+use crate::linux::app::HostHandle;
+pub(super) use crate::linux::app::{HostRequest as Request, ShortcutTarget};
+use crate::linux::input::LinuxHotkey;
 
 /// The host registers recorded shortcuts (`SetShortcut`) and saves them.
 pub(super) const HOST_SAVES_SHORTCUTS: bool = true;
@@ -24,14 +24,33 @@ pub(super) const TERMINAL_PASTE: bool = true;
 /// Linux has no tray, so the window offers Quit Hex.
 pub(super) const QUIT_IN_WINDOW: bool = true;
 
+/// Closes an open window and gives the event loop a moment to tear its
+/// surface down before Hex quits. Quitting with the window still open
+/// destroyed it during the loop's exit, which crashed NVIDIA's driver on
+/// Wayland (#821); closing it first, as the window's own close does, exits
+/// cleanly. Bounded, so a loop that never answers still quits.
+pub(super) fn close_before_quit(window: &rune::AppHandle<super::Ui>) {
+    use std::time::{Duration, Instant};
+    if !window.is_visible() {
+        return;
+    }
+    window.close();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while window.is_visible() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // The surface goes with the loop's next turns, after the close itself.
+    std::thread::sleep(Duration::from_millis(100));
+}
+
 /// The host the window's app runs beside; none for a headless `--snap` of
 /// another process's `hex status`.
 pub(crate) type Connect = Option<HostHandle>;
 
 pub(super) enum Backend {
-    Host(HostHandle, Option<Box<crate::linux_input::MouseCapture>>),
+    Host(HostHandle, Option<Box<crate::linux::input::MouseCapture>>),
     /// `--snap --scene live` from a separate process.
-    Status(Option<Box<crate::linux_service::Status>>, Option<String>),
+    Status(Option<Box<crate::linux::service::Status>>, Option<String>),
 }
 
 impl Backend {
@@ -50,9 +69,9 @@ impl Backend {
             Self::Host(host, capture) => {
                 match &request {
                     Request::CaptureShortcutFor(_)
-                        if !crate::linux_session::LinuxSession::detect().is_wayland() =>
+                        if !crate::linux::session::LinuxSession::detect().is_wayland() =>
                     {
-                        *capture = crate::linux_input::MouseCapture::start()
+                        *capture = crate::linux::input::MouseCapture::start()
                             .map(Box::new)
                             .inspect_err(|error| tracing::warn!(%error, "mouse shortcut capture unavailable"))
                             .ok();
@@ -71,9 +90,13 @@ impl Backend {
     }
 
     /// Saves through the host, which adopts the settings at once.
-    pub(super) fn save(&mut self, settings: &AppSettings) -> Result<()> {
+    pub(super) fn save(
+        &mut self,
+        base: &AppSettings,
+        settings: &AppSettings,
+    ) -> Result<AppSettings> {
         match self {
-            Self::Host(host, _) => host.save_settings(settings.clone()),
+            Self::Host(host, _) => host.save_settings(base, settings),
             Self::Status(..) => Err(eyre!("This window only shows `hex status`")),
         }
     }
@@ -97,7 +120,7 @@ impl Backend {
         match self {
             Self::Host(..) => {}
             Self::Status(status, error) => {
-                match crate::linux_service::request(crate::linux_service::Request::Status) {
+                match crate::linux::service::request(crate::linux::service::Request::Status) {
                     Ok(state) => (*status, *error) = (Some(Box::new(state)), None),
                     Err(failure) => (*status, *error) = (None, Some(failure.to_string())),
                 }
@@ -129,6 +152,8 @@ impl Backend {
                 operation_error: desktop.operation_error,
                 transcription: desktop.transcription,
                 update_status: desktop.update_status,
+                update_notes: desktop.update_notes,
+                update_blocked: None,
                 editing,
             },
             settings,
@@ -165,32 +190,41 @@ pub(super) fn history(
     connect.as_ref()?.history()
 }
 
+/// The window's recorder and `hex settings set` both refuse a key X11 or
+/// the shortcuts portal can't bind, before it is saved.
 pub(super) fn validate_hotkey(
-    _: ShortcutTarget,
+    target: ShortcutTarget,
     binding: &HotkeyBinding,
 ) -> Result<(), &'static str> {
-    if binding.key.as_ref().is_some_and(|key| key.is_mouse())
-        && crate::linux_session::LinuxSession::detect().is_wayland()
-    {
+    let wayland = crate::linux::session::LinuxSession::detect().is_wayland();
+    if binding.key.as_ref().is_some_and(|key| key.is_mouse()) && wayland {
         return Err(tr(
             "Configure mouse shortcuts in your Wayland desktop using the hex commands",
         ));
     }
-    LinuxHotkey::from(binding)
+    let hotkey = LinuxHotkey::from(binding);
+    hotkey
         .validate()
+        // The cancel key is never asked of the portal.
+        .and_then(|()| match target {
+            ShortcutTarget::Cancel => Ok(()),
+            _ if wayland => hotkey.portal_trigger().map(drop),
+            _ => Ok(()),
+        })
         .map_err(|_| tr("Add a key Linux can register"))
 }
 
 /// Wayland never says which application is focused.
 pub(super) fn focused_application_known() -> bool {
-    !crate::linux_session::LinuxSession::detect().is_wayland()
+    !crate::linux::session::LinuxSession::detect().is_wayland()
 }
 
-/// Linux has no Launch at login row; autostart is the desktop entry.
+/// The XDG autostart entry is the source of truth, never `settings.json`.
 pub(super) fn launch_at_login() -> Option<Result<bool, String>> {
-    None
+    Some(crate::linux::login_item::is_enabled().map_err(|error| format!("{error:#}")))
 }
 
-pub(super) fn set_launch_at_login(_: bool) -> Result<bool, String> {
-    Err("Launch at login is not available on Linux".into())
+pub(super) fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
+    crate::linux::login_item::set_enabled(enabled).map_err(|error| format!("{error:#}"))?;
+    crate::linux::login_item::is_enabled().map_err(|error| format!("{error:#}"))
 }
